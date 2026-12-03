@@ -120,6 +120,7 @@ fn run_daemon(
     initial_ui_cmd: Option<UiCommand>,
 ) -> Result<(), String> {
     let config_path = AppConfig::default_config_path();
+    let history_path = AppConfig::default_history_path();
     let pinned_path = AppConfig::default_pinned_path();
     let cache_dir = AppConfig::default_cache_dir();
     let config = match AppConfig::load_from_path(&config_path) {
@@ -134,6 +135,14 @@ fn run_daemon(
     if let Err(err) = initial_store.load_pinned_from_path(&pinned_path, &cache_dir) {
         eprintln!("ClipOn 警告: 定型句ファイルの読込に失敗しました（継続します）: {err}");
     }
+    if config.history.persist {
+        if let Err(err) = initial_store.load_history_from_path(&history_path, &cache_dir) {
+            eprintln!("ClipOn 警告: 通常履歴ファイルの読込に失敗しました（継続します）: {err}");
+        }
+    }
+    let _ = initial_store.gc_orphan_cached_images(&cache_dir);
+    let initial_trigger = config.trigger.clone();
+    let config_shared = Arc::new(Mutex::new(config));
     let history = Arc::new(Mutex::new(initial_store));
     let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>();
     let (ctx_tx, ctx_rx) = mpsc::channel::<egui::Context>();
@@ -159,10 +168,26 @@ fn run_daemon(
     };
 
     let history_for_cb = Arc::clone(&history);
+    let config_for_cb = Arc::clone(&config_shared);
+    let history_path_for_cb = history_path.clone();
+    let cache_dir_for_cb = cache_dir.clone();
     let notifier_for_cb = notifier.clone();
     let clipboard = ClipboardHandle::spawn(move |content| {
+        let persist = config_for_cb
+            .lock()
+            .map(|cfg| cfg.history.persist)
+            .unwrap_or(true);
         let updated = if let Ok(mut guard) = history_for_cb.lock() {
-            guard.push(content)
+            let pushed = guard.push(content);
+            if pushed && persist {
+                if let Err(err) =
+                    guard.save_history_to_path(&history_path_for_cb, &cache_dir_for_cb)
+                {
+                    eprintln!("ClipOn 警告: 通常履歴の保存に失敗しました: {err}");
+                }
+                let _ = guard.gc_orphan_cached_images(&cache_dir_for_cb);
+            }
+            pushed
         } else {
             false
         };
@@ -174,7 +199,7 @@ fn run_daemon(
     let (paste_tx, paste_handle) = spawn_paste_worker();
 
     let notifier_for_key = notifier.clone();
-    let keyhook = KeyHookHandle::spawn(config.trigger.clone(), move || {
+    let keyhook = KeyHookHandle::spawn(initial_trigger, move || {
         notifier_for_key.send(UiCommand::ShowPopup { anchor: None });
     });
 
@@ -203,8 +228,9 @@ fn run_daemon(
     }
 
     let shared = Arc::new(AppState {
-        config: Mutex::new(config),
+        config: config_shared,
         config_path,
+        history_path,
         pinned_path,
         cache_dir,
         history,
@@ -216,6 +242,7 @@ fn run_daemon(
     let gui_result = run_gui(Arc::clone(&shared), ui_rx, ctx_tx);
 
     // GUI 終了後は全バックグラウンドリソースを順序よくクリーンに停止する。
+    shared.sync_history_persistence();
     if let Some(tray) = tray_handle {
         tray.shutdown();
     }

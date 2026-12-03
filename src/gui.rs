@@ -105,9 +105,11 @@ pub fn switch_popup_tab_on_arrow(current: PopupTab, key: egui::Key) -> Option<Po
 /// GUI とバックグラウンドワーカー間で共有するアプリケーション状態。
 pub struct AppState {
     /// 現在のアプリケーション設定。
-    pub config: Mutex<AppConfig>,
+    pub config: Arc<Mutex<AppConfig>>,
     /// 設定ファイル (`config.toml`) の保存先パス。
     pub config_path: PathBuf,
+    /// 通常履歴ファイル (`history.toml`) の保存先パス。
+    pub history_path: PathBuf,
     /// 定型句ファイル (`pinned.toml`) の保存先パス。
     pub pinned_path: PathBuf,
     /// 画像一時保存キャッシュディレクトリ。
@@ -129,6 +131,26 @@ impl AppState {
             if let Some(tx) = guard.as_ref() {
                 let _ = tx.send(Some(paste_key));
             }
+        }
+    }
+
+    /// 現在の設定 (`history.persist`) に応じて通常履歴ファイルと孤立画像キャッシュを同期する。
+    pub fn sync_history_persistence(&self) {
+        let persist = self
+            .config
+            .lock()
+            .map(|cfg| cfg.history.persist)
+            .unwrap_or(true);
+        if let Ok(history) = self.history.lock() {
+            if persist {
+                if let Err(err) = history.save_history_to_path(&self.history_path, &self.cache_dir)
+                {
+                    eprintln!("ClipOn 警告: 通常履歴の保存に失敗しました: {err}");
+                }
+            } else if let Err(err) = HistoryStore::delete_history_file(&self.history_path) {
+                eprintln!("ClipOn 警告: 通常履歴ファイルの削除に失敗しました: {err}");
+            }
+            let _ = history.gc_orphan_cached_images(&self.cache_dir);
         }
     }
 }
@@ -832,6 +854,7 @@ impl ClipOnApp {
                     history.promote_to_front(pos);
                 }
             }
+            self.shared.sync_history_persistence();
         }
 
         let cfg = self
@@ -1416,6 +1439,7 @@ impl ClipOnApp {
             *cfg_guard = draft.config;
         }
 
+        self.shared.sync_history_persistence();
         self.refresh_history_snapshot();
         self.hide_window(ctx);
     }
@@ -1427,6 +1451,7 @@ impl ClipOnApp {
         let mut trigger_save = false;
         let mut trigger_cancel = false;
         let mut toggle_capture = false;
+        let mut clear_history_now = false;
         let backend_status = self.shared.keyhook.backend_status();
 
         let current_lang = self
@@ -1589,6 +1614,25 @@ impl ClipOnApp {
                                     .suffix(tr(lang, " 件", " items")),
                             );
                         });
+
+                        ui.checkbox(
+                            &mut draft.config.history.persist,
+                            tr(
+                                lang,
+                                "再起動後も通常履歴を保持する（秘密鍵・APIキー等は自動除外）",
+                                "Persist clipboard history across reboots (auto-skips secrets & API keys)",
+                            ),
+                        );
+                        if ui
+                            .button(tr(
+                                lang,
+                                "🗑️ 通常履歴を今すぐ全消去（保存ファイルも削除）",
+                                "🗑️ Clear All History Now (Also Removes Saved File)",
+                            ))
+                            .clicked()
+                        {
+                            clear_history_now = true;
+                        }
 
                         ui.add_space(2.0);
                         ui.checkbox(
@@ -1788,6 +1832,15 @@ impl ClipOnApp {
                     }
                 });
         });
+
+        if clear_history_now {
+            if let Ok(mut history) = self.shared.history.lock() {
+                history.clear();
+                let _ = HistoryStore::delete_history_file(&self.shared.history_path);
+                let _ = history.gc_orphan_cached_images(&self.shared.cache_dir);
+            }
+            self.refresh_history_snapshot();
+        }
 
         if toggle_capture {
             if let Some(draft) = &mut self.settings {

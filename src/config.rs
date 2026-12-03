@@ -52,12 +52,14 @@ pub struct TriggerConfig {
     pub interval_ms: u64,
 }
 
-/// クリップボード履歴の保持件数設定。
+/// クリップボード履歴の保持件数および永続化設定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistoryConfig {
     /// 保持・表示する最大履歴件数（`1..=500`）。
     pub max_items: usize,
+    /// PC 再起動後も通常履歴をディスク (`~/.local/share/clipon/history.toml`) へ保存・復元するか。
+    pub persist: bool,
 }
 
 /// 選択決定後の貼り付け動作設定。
@@ -143,7 +145,10 @@ impl Default for TriggerConfig {
 
 impl Default for HistoryConfig {
     fn default() -> Self {
-        Self { max_items: 25 }
+        Self {
+            max_items: 25,
+            persist: true,
+        }
     }
 }
 
@@ -183,16 +188,15 @@ impl AppConfig {
 
     /// 指定パスから `config.toml` を読み込む。ファイルが存在しない場合はデフォルト設定を返す。
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let raw = match std::fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => {
-                return Err(format!(
-                    "設定ファイルの読み込みに失敗しました ({}): {err}",
-                    path.display()
-                ));
-            }
+        let Some(bytes) = read_file_secure_limited(path, 1024 * 1024)? else {
+            return Ok(Self::default());
         };
+        let raw = String::from_utf8(bytes).map_err(|err| {
+            format!(
+                "設定ファイルの UTF-8 デコードに失敗しました ({}): {err}",
+                path.display()
+            )
+        })?;
 
         let mut cfg: Self = toml::from_str(&raw).map_err(|err| {
             format!(
@@ -210,7 +214,7 @@ impl AppConfig {
         normalized.sanitize();
         let serialized = toml::to_string_pretty(&normalized)
             .map_err(|err| format!("設定の TOML シリアライズに失敗しました: {err}"))?;
-        atomic_write_file(path, serialized.as_bytes())
+        atomic_write_file_secure(path, serialized.as_bytes(), true)
     }
 
     /// デフォルトの設定ファイルパス（`~/.config/clipon/config.toml`）を返す。
@@ -221,6 +225,13 @@ impl AppConfig {
     /// デフォルトの定型句（ピン留め履歴）保存ファイルパス（`~/.config/clipon/pinned.toml`）を返す。
     pub fn default_pinned_path() -> PathBuf {
         xdg_config_dir().join("clipon").join("pinned.toml")
+    }
+
+    /// デフォルトの通常履歴永続化ファイルパス（`~/.local/share/clipon/history.toml`）を返す。
+    ///
+    /// 設定ディレクトリ (`~/.config`) と分離することで、dotfiles 同期等での誤公開を防ぐ。
+    pub fn default_history_path() -> PathBuf {
+        xdg_data_dir().join("clipon").join("history.toml")
     }
 
     /// デフォルトのキャッシュディレクトリパス（`~/.cache/clipon`）を返す。
@@ -255,7 +266,7 @@ pub fn is_autostart_enabled_at(path: &Path) -> bool {
 pub fn set_autostart_at(path: &Path, exec_path: &Path, enabled: bool) -> Result<(), String> {
     if enabled {
         let content = render_desktop_entry(exec_path);
-        atomic_write_file(path, content.as_bytes())
+        atomic_write_file_secure(path, content.as_bytes(), false)
     } else {
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -306,6 +317,17 @@ fn xdg_cache_dir() -> PathBuf {
     PathBuf::from(".cache")
 }
 
+/// ユーザーローカルデータディレクトリ（通常 `~/.local/share`）を取得する。
+fn xdg_data_dir() -> PathBuf {
+    if let Some(base) = BaseDirs::new() {
+        return base.data_local_dir().to_path_buf();
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local").join("share");
+    }
+    PathBuf::from(".local").join("share")
+}
+
 /// Desktop Entry の `Exec=` フィールド向けにパス文字列を安全にクォートする。
 fn quote_desktop_exec_path(exec_path: &Path) -> String {
     let raw = exec_path.to_string_lossy();
@@ -333,9 +355,23 @@ fn quote_desktop_exec_path(exec_path: &Path) -> String {
     escaped
 }
 
-/// 同一ディレクトリ内の一時ファイルを経由して所有者限定権限 (`0600`) で原子的にファイルを書き込む。
-fn atomic_write_file(path: &Path, content: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+/// 一時ファイル名衝突回避用の単調増加カウンタ。
+static TMP_FILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 同一ディレクトリ内に `O_CREAT | O_EXCL` かつ所有者限定権限 (`0600`) で一時ファイルを作成し、
+/// 同期書き込み後に原子的に置換する。
+///
+/// - `restrict_parent_dir` が `true` の場合、親ディレクトリがシンボリックリンクでないことを検証し `0700` へ制限する。
+/// - 保存先 `path` 自体がシンボリックリンクとして存在している場合は、シンボリックリンク攻撃防止のためエラーを返す。
+pub fn atomic_write_file_secure(
+    path: &Path,
+    content: &[u8],
+    restrict_parent_dir: bool,
+) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::Ordering;
 
     let parent = path
         .parent()
@@ -348,27 +384,100 @@ fn atomic_write_file(path: &Path, content: &[u8]) -> Result<(), String> {
         )
     })?;
 
+    if restrict_parent_dir {
+        let parent_meta = std::fs::symlink_metadata(parent).map_err(|err| {
+            format!(
+                "親ディレクトリのメタデータ取得に失敗しました ({}): {err}",
+                parent.display()
+            )
+        })?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+            return Err(format!(
+                "セキュリティ保護のため、シンボリックリンクまたは非ディレクトリ配下へは保存できません ({})",
+                parent.display()
+            ));
+        }
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "親ディレクトリの権限設定 (0700) に失敗しました ({}): {err}",
+                parent.display()
+            )
+        })?;
+    }
+
+    if let Ok(existing_meta) = std::fs::symlink_metadata(path) {
+        if existing_meta.file_type().is_symlink() {
+            return Err(format!(
+                "セキュリティ保護のため、シンボリックリンク先へは上書き保存できません ({})",
+                path.display()
+            ));
+        }
+    }
+
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("clipon");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let pid = std::process::id();
 
-    std::fs::write(&tmp_path, content).map_err(|err| {
-        format!(
-            "一時ファイルの書き込みに失敗しました ({}): {err}",
-            tmp_path.display()
-        )
-    })?;
+    // O_CREAT | O_EXCL + mode(0o600) で作成瞬間から他ユーザー読み取り不可かつシンボリックリンク非追従を保証する。
+    let mut created_tmp: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..32 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created_tmp = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "一時ファイルの安全な作成に失敗しました ({}): {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
 
-    if let Err(err) =
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
-    {
+    let (tmp_path, mut tmp_file) = created_tmp
+        .ok_or_else(|| format!("一時ファイル名の確保に失敗しました ({})", parent.display()))?;
+
+    let write_res = (|| -> Result<(), String> {
+        tmp_file.write_all(content).map_err(|err| {
+            format!(
+                "一時ファイルの書き込みに失敗しました ({}): {err}",
+                tmp_path.display()
+            )
+        })?;
+        // umask 等の影響を受けないよう念のため 0600 を明示確定させる。
+        tmp_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| {
+                format!(
+                    "一時ファイルのパーミッション設定 (0600) に失敗しました ({}): {err}",
+                    tmp_path.display()
+                )
+            })?;
+        tmp_file.sync_all().map_err(|err| {
+            format!(
+                "一時ファイルのディスク同期に失敗しました ({}): {err}",
+                tmp_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "一時ファイルのパーミッション設定 (0600) に失敗しました ({}): {err}",
-            tmp_path.display()
-        ));
+        return Err(err);
     }
 
     if let Err(err) = std::fs::rename(&tmp_path, path) {
@@ -379,6 +488,66 @@ fn atomic_write_file(path: &Path, content: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// シンボリックリンクを拒否し、最大バイト数上限付きで安全にファイルを読み込む。
+/// ファイルが存在しない場合は `Ok(None)` を返す。
+pub fn read_file_secure_limited(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read as _;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "ファイルのメタデータ取得に失敗しました ({}): {err}",
+                path.display()
+            ));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "セキュリティ保護のため、シンボリックリンクからの読み込みを拒否しました ({})",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "通常ファイルではないため読み込みを拒否しました ({})",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "ファイルサイズが上限 ({max_bytes} bytes) を超過しているため読み込みを拒否しました ({})",
+            path.display()
+        ));
+    }
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        format!(
+            "ファイルのオープンに失敗しました ({}): {err}",
+            path.display()
+        )
+    })?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            format!(
+                "ファイルの読み込みに失敗しました ({}): {err}",
+                path.display()
+            )
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "読み込み中にファイルサイズが上限 ({max_bytes} bytes) を超過しました ({})",
+            path.display()
+        ));
+    }
+
+    Ok(Some(buf))
 }
 
 #[cfg(test)]
@@ -393,6 +562,7 @@ mod tests {
         assert_eq!(cfg.trigger.tap_count, 2);
         assert_eq!(cfg.trigger.interval_ms, 350);
         assert_eq!(cfg.history.max_items, 25);
+        assert!(cfg.history.persist);
         assert!(cfg.paste.auto_paste);
         assert_eq!(cfg.paste.paste_key, "Ctrl+v");
         assert_eq!(cfg.media.file_mode, FileMode::Path);
@@ -415,6 +585,7 @@ mod tests {
         custom.trigger.tap_count = 3;
         custom.trigger.interval_ms = 500;
         custom.history.max_items = 40;
+        custom.history.persist = false;
         custom.paste.auto_paste = false;
         custom.paste.paste_key = "Shift+Insert".to_string();
         custom.media.file_mode = FileMode::File;
@@ -519,5 +690,46 @@ max_items = 5000
             mode, 0o600,
             "設定ファイルのパーミッションは所有者限定の 0600 であるべき (actual: {mode:04o})"
         );
+        let dir_mode = std::fs::metadata(config_path.parent().expect("親ディレクトリ"))
+            .expect("親ディレクトリメタデータ取得成功")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "設定ディレクトリのパーミッションは所有者限定の 0700 であるべき (actual: {dir_mode:04o})"
+        );
+    }
+
+    #[test]
+    fn secure_io_rejects_symlinks_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("TempDir作成");
+        let real_file = dir.path().join("real.txt");
+        let link_file = dir.path().join("link.txt");
+        std::fs::write(&real_file, b"original").expect("元ファイル作成");
+        symlink(&real_file, &link_file).expect("シンボリックリンク作成");
+
+        // シンボリックリンク先への書き込みは拒否されること
+        let write_err = atomic_write_file_secure(&link_file, b"evil", false)
+            .expect_err("シンボリックリンク上書きは拒否されるべき");
+        assert!(write_err.contains("シンボリックリンク"));
+        assert_eq!(
+            std::fs::read(&real_file).expect("元ファイル確認"),
+            b"original"
+        );
+
+        // シンボリックリンクからの読み込みは拒否されること
+        let read_err = read_file_secure_limited(&link_file, 1024)
+            .expect_err("シンボリックリンク読み込みは拒否されるべき");
+        assert!(read_err.contains("シンボリックリンク"));
+
+        // サイズ上限超過の読み込みは拒否されること
+        let oversized = dir.path().join("oversized.bin");
+        std::fs::write(&oversized, vec![b'A'; 128]).expect("テストファイル作成");
+        let size_err = read_file_secure_limited(&oversized, 64)
+            .expect_err("上限超過ファイル読み込みは拒否されるべき");
+        assert!(size_err.contains("上限"));
     }
 }

@@ -117,6 +117,14 @@ clipon --help       Print CLI help
 
 ### Changelog
 
+#### v1.2.1 — Secure Persistent Clipboard History & Secret-Leakage Protection
+- **Persistent Normal History Across Reboots**: Regular clipboard history is now automatically saved up to `max_items` and restored on startup (`~/.local/share/clipon/history.toml`, separated from `~/.config` to avoid accidental dotfiles sync leakage).
+- **Hardened File I/O (`O_CREAT | O_EXCL` + `0700` / `0600`)**: All atomic writes create temporary files strictly with `0600` from creation (`create_new(true)` + `mode(0o600)` + `sync_all`), enforce `0700` on private directories, and reject symlinks and oversized files on both read and write to prevent TOCTOU, symlink attacks, and DoS.
+- **Automatic Password Manager & Secret Exclusion**:
+  - Skips clipboard items carrying X11 password manager hints (`x-kde-passwordManagerHint`, `application/x-kde-passwordManagerHint` used by KeePassXC, Bitwarden, etc.).
+  - Automatically skips persisting sensitive text patterns (PEM private keys, GitHub/OpenAI/Anthropic/Stripe/AWS/Slack/GitLab/Google API tokens, JWTs) and oversized texts (`> 1 MiB`) to disk.
+- **Orphaned Image Cache GC & Settings Controls**: Unreferenced cached PNG screenshots are automatically deleted when items roll out of history. Added a **"Persist clipboard history across reboots"** toggle (default: ON) and a **"Clear All History Now"** button in Settings.
+
 #### v1.2.0 — 📌 Pinned Templates Tab & `←` / `→` Arrow Tab Switching
 - **📌 Pin Any History Item as a Template**: Added a high-contrast `📌` toggle button to each row. Clicking `📌` pins (or unpins) the item into the **📌 Pinned (定型句)** tab so frequently used snippets, paths, or images are permanently protected from rolling out of the history buffer. Fixed button hit-testing separation from row selection so pinning is instant and reliable.
 - **Instant `←` / `→` Keyboard Tab Navigation**: Press `→` in the popup to switch to the **📌 Pinned** tab, and press `←` to return to **📋 History** (or click the tab headers directly). All single-key shortcuts (`1`–`9`, `a`–`z`) and `↑` / `↓` + `Enter` auto-paste work identically in both tabs.
@@ -215,6 +223,7 @@ interval_ms = 350   # 連続タップ判定間隔 (80〜2000 ms)
 
 [history]
 max_items = 25      # 保持・表示する最大履歴件数 (5〜200)
+persist = true      # 再起動後も通常履歴を ~/.local/share/clipon/history.toml に保存・復元するか
 
 [paste]
 auto_paste = true   # 選択後に直前ウィンドウへ自動貼り付けするか
@@ -235,6 +244,14 @@ language = "ja"     # UI表示言語: "ja" (日本語) | "en" (English)
 ---
 
 ### 更新履歴 (Changelog)
+
+#### v1.2.1 — 通常履歴のセキュア永続化 ＆ 機密情報漏洩防御アップデート
+- **PC再起動後の通常履歴自動復元 (`~/.local/share/clipon/history.toml`)**: 定型句に登録していない通常のクリップボード履歴も、設定上限（`max_items`）まで自動保存され、PC再起動後もそのまま復元されるようになりました。dotfiles 同期等での誤公開を防ぐため、設定ファイル（`~/.config/clipon/`）とは分離した XDG データ領域へ保存します。
+- **ファイルI/Oの脆弱性対策強化（TOCTOU・シンボリックリンク攻撃遮断）**: 保存ディレクトリを `0700`、ファイル作成を `O_CREAT | O_EXCL` ＋ `0600`（作成瞬間から他ユーザー読み取り不可）＋ `sync_all` の原子的置換へ統一。読み込み・書き込み・削除のすべてでシンボリックリンクを拒否し、異常サイズファイルに対する上限チェックを導入しました。
+- **パスワードマネージャー＆機密テキストの自動除外**:
+  - KeePassXC / Bitwarden 等のパスワードマネージャーが付与する X11 機密ヒント（`x-kde-passwordManagerHint` 等）を検知した場合、履歴への取り込みと保存を完全にスキップします。
+  - SSH/TLS秘密鍵ヘッダや主要APIトークン（GitHub / OpenAI / Anthropic / Stripe / AWS / Slack / GitLab / Google / JWT）および 1 MiB 超の巨大テキストは、ディスク永続化対象から自動的に除外します。
+- **孤立画像キャッシュの自動削除（GC）＆ 設定UI追加**: 履歴上限から押し出されたスクリーンショットの孤立PNGキャッシュを自動削除します。設定画面に「再起動後も通常履歴を保持する」チェックボックス（既定ON）と「🗑️ 通常履歴を今すぐ全消去（保存ファイルも削除）」ボタンを追加しました。
 
 #### v1.2.0 — 📌 ピン留め定型句タブ ＆ `←` `→` キータブ切り替え機能
 - **📌 クリックによる定型句固定・解除**: 履歴画面の各行左端に高コントラストな `📌` ボタンを追加。クリックするとそのコピー（テキスト・ファイル・画像）が定型句として固定され（固定中は黄色に点灯）、再クリックで解除できます。行選択のクリック判定エリアとピン留めボタンのヒットテストを分離し、誤タップなく快適・確実に固定化できるように最適化しました。

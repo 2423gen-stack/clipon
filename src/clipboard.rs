@@ -67,6 +67,8 @@ x11rb::atom_manager! {
         TEXT_URI_LIST: b"text/uri-list",
         GNOME_COPIED_FILES: b"x-special/gnome-copied-files",
         IMAGE_PNG: b"image/png",
+        KDE_PASSWORD_MANAGER_HINT: b"x-kde-passwordManagerHint",
+        APP_KDE_PASSWORD_MANAGER_HINT: b"application/x-kde-passwordManagerHint",
         CLIPON_SELECTION_PROP: b"CLIPON_SELECTION_DATA",
         CLIPON_WAKE: b"CLIPON_WAKE",
     }
@@ -290,6 +292,12 @@ fn effective_target_property(property: Atom, target: Atom) -> Atom {
     } else {
         property
     }
+}
+
+/// `TARGETS` にパスワードマネージャー由来の機密ヒント（`x-kde-passwordManagerHint` 等）が含まれているか判定する。
+fn has_sensitive_target_hint(available_targets: &[Atom], atoms: &Atoms) -> bool {
+    available_targets.contains(&atoms.KDE_PASSWORD_MANAGER_HINT)
+        || available_targets.contains(&atoms.APP_KDE_PASSWORD_MANAGER_HINT)
 }
 
 /// `TARGETS` に含まれるアトム列から、テキスト取得に用いる優先ターゲット順を抽出する。
@@ -941,6 +949,12 @@ impl ClipboardWorker {
             TargetsFetch::Aborted => return None,
         };
 
+        // 0. パスワードマネージャー（KeePassXC / Bitwarden 等）が付与する機密ヒントを検知した場合は
+        //    履歴取り込みおよびディスク永続化を完全にスキップする。
+        if has_sensitive_target_hint(&available_targets, &self.atoms) {
+            return None;
+        }
+
         // 1. text/uri-list を最優先で確認し、ローカルファイルパス群があれば採用する。
         if available_targets.contains(&self.atoms.TEXT_URI_LIST) {
             match self.request_selection_bytes(self.atoms.TEXT_URI_LIST) {
@@ -1278,6 +1292,8 @@ mod tests {
             TEXT_URI_LIST: 107,
             GNOME_COPIED_FILES: 108,
             IMAGE_PNG: 109,
+            KDE_PASSWORD_MANAGER_HINT: 112,
+            APP_KDE_PASSWORD_MANAGER_HINT: 113,
             CLIPON_SELECTION_PROP: 110,
             CLIPON_WAKE: 111,
         }
@@ -1500,6 +1516,24 @@ mod tests {
             true,
             None,
             self_win,
+        ));
+    }
+
+    #[test]
+    fn sensitive_password_manager_hint_is_detected() {
+        let atoms = make_test_atoms();
+
+        assert!(!has_sensitive_target_hint(
+            &[atoms.UTF8_STRING, atoms.STRING],
+            &atoms
+        ));
+        assert!(has_sensitive_target_hint(
+            &[atoms.UTF8_STRING, atoms.KDE_PASSWORD_MANAGER_HINT],
+            &atoms
+        ));
+        assert!(has_sensitive_target_hint(
+            &[atoms.UTF8_STRING, atoms.APP_KDE_PASSWORD_MANAGER_HINT],
+            &atoms
         ));
     }
 }

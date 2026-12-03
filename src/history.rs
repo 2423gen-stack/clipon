@@ -1,12 +1,20 @@
 //! クリップボード履歴のリングバッファおよびファイル・画像メディア管理モジュール。
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::UiLanguage;
+use crate::config::{atomic_write_file_secure, read_file_secure_limited, UiLanguage};
+
+/// 永続化ファイル（`history.toml` / `pinned.toml`）の最大読み込みバイト数（16 MiB）。
+const MAX_PERSISTED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// 通常履歴としてディスクへ永続化する単一テキストの最大バイト数（1 MiB）。
+const MAX_PERSISTED_TEXT_BYTES: usize = 1024 * 1024;
+/// キャッシュ画像 PNG の最大読み込みバイト数（32 MiB）。
+const MAX_CACHED_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// FNV-1a 64-bit の初期オフセット基底。
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -236,94 +244,24 @@ impl HistoryStore {
 
     /// 定型句リストを `pinned.toml`（画像は `cache_dir` 内の PNG）へ原子的に保存する。
     pub fn save_pinned_to_path(&self, path: &Path, cache_dir: &Path) -> Result<(), String> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut records = Vec::with_capacity(self.pinned_items.len());
-        for item in &self.pinned_items {
-            match &item.content {
-                ClipContent::Text(text) => {
-                    records.push(PinnedRecord::Text { text: text.clone() });
-                }
-                ClipContent::FilePaths(paths) => {
-                    records.push(PinnedRecord::Files {
-                        uri_list: encode_uri_list(paths),
-                    });
-                }
-                ClipContent::Image {
-                    png_bytes,
-                    width,
-                    height,
-                } => {
-                    let _ = ensure_cached_image_path(cache_dir, item.hash, png_bytes)?;
-                    records.push(PinnedRecord::Image {
-                        hash_hex: format!("{:016x}", item.hash),
-                        width: *width,
-                        height: *height,
-                    });
-                }
-            }
-        }
-
+        let records = serialize_items_to_records(&self.pinned_items, cache_dir, false)?;
         let payload = PinnedFileFormat { items: records };
         let serialized = toml::to_string_pretty(&payload)
             .map_err(|err| format!("定型句データの TOML シリアライズに失敗しました: {err}"))?;
-
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|err| {
-            format!(
-                "定型句保存ディレクトリの作成に失敗しました ({}): {err}",
-                parent.display()
-            )
-        })?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("pinned.toml");
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-        std::fs::write(&tmp_path, serialized.as_bytes()).map_err(|err| {
-            format!(
-                "定型句一時ファイルの書き込みに失敗しました ({}): {err}",
-                tmp_path.display()
-            )
-        })?;
-
-        if let Err(err) =
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
-        {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!(
-                "定型句一時ファイルの権限設定 (0600) に失敗しました ({}): {err}",
-                tmp_path.display()
-            ));
-        }
-
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!(
-                "定型句ファイルの原子的保存に失敗しました ({}): {err}",
-                path.display()
-            ));
-        }
-
-        Ok(())
+        atomic_write_file_secure(path, serialized.as_bytes(), true)
     }
 
     /// `pinned.toml`（および画像キャッシュ）から定型句リストを読み込んで復元する。
     pub fn load_pinned_from_path(&mut self, path: &Path, cache_dir: &Path) -> Result<(), String> {
-        let raw = match std::fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(format!(
-                    "定型句ファイルの読み込みに失敗しました ({}): {err}",
-                    path.display()
-                ));
-            }
+        let Some(bytes) = read_file_secure_limited(path, MAX_PERSISTED_FILE_BYTES)? else {
+            return Ok(());
         };
+        let raw = String::from_utf8(bytes).map_err(|err| {
+            format!(
+                "定型句ファイルの UTF-8 デコードに失敗しました ({}): {err}",
+                path.display()
+            )
+        })?;
 
         let parsed: PinnedFileFormat = toml::from_str(&raw).map_err(|err| {
             format!(
@@ -333,39 +271,132 @@ impl HistoryStore {
         })?;
 
         self.pinned_items.clear();
-        for rec in parsed.items {
-            match rec {
-                PinnedRecord::Text { text } => {
-                    self.pin_content(ClipContent::Text(text));
-                }
-                PinnedRecord::Files { uri_list } => {
-                    let paths = parse_uri_list(&uri_list);
-                    if !paths.is_empty() {
-                        self.pin_content(ClipContent::FilePaths(paths));
-                    }
-                }
-                PinnedRecord::Image {
-                    hash_hex,
-                    width,
-                    height,
-                } => {
-                    let Ok(hash) = u64::from_str_radix(hash_hex.trim(), 16) else {
-                        continue;
-                    };
-                    let img_path = cache_dir.join(format!("clipon_img_{hash:016x}.png"));
-                    if let Ok(png_bytes) = std::fs::read(&img_path) {
-                        if !png_bytes.is_empty() {
-                            self.pin_content(ClipContent::Image {
-                                png_bytes,
-                                width,
-                                height,
-                            });
-                        }
-                    }
-                }
-            }
+        for content in deserialize_records_to_contents(parsed.items, cache_dir) {
+            self.pin_content(content);
         }
         Ok(())
+    }
+
+    /// 通常履歴リストを `history.toml`（画像は `cache_dir` 内の PNG）へ原子的に保存する。
+    ///
+    /// セキュリティ保護のため、秘密鍵・APIトークン等の機密テキストおよび上限超過（1 MiB超）の
+    /// テキストはディスク永続化対象から自動的にスキップする。
+    pub fn save_history_to_path(&self, path: &Path, cache_dir: &Path) -> Result<(), String> {
+        let limit = self.items.len().min(self.max_items);
+        let records = serialize_items_to_records(&self.items[..limit], cache_dir, true)?;
+        let payload = PinnedFileFormat { items: records };
+        let serialized = toml::to_string_pretty(&payload)
+            .map_err(|err| format!("通常履歴データの TOML シリアライズに失敗しました: {err}"))?;
+        atomic_write_file_secure(path, serialized.as_bytes(), true)
+    }
+
+    /// `history.toml`（および画像キャッシュ）から通常履歴リストを読み込んで復元する。
+    ///
+    /// 復元後も先頭（最新）から末尾（最古）の順序を維持し、`max_items` 件を超過する分は切り捨てる。
+    pub fn load_history_from_path(&mut self, path: &Path, cache_dir: &Path) -> Result<(), String> {
+        let Some(bytes) = read_file_secure_limited(path, MAX_PERSISTED_FILE_BYTES)? else {
+            return Ok(());
+        };
+        let raw = String::from_utf8(bytes).map_err(|err| {
+            format!(
+                "通常履歴ファイルの UTF-8 デコードに失敗しました ({}): {err}",
+                path.display()
+            )
+        })?;
+
+        let parsed: PinnedFileFormat = toml::from_str(&raw).map_err(|err| {
+            format!(
+                "通常履歴ファイル (TOML) の解析に失敗しました ({}): {err}",
+                path.display()
+            )
+        })?;
+
+        self.items.clear();
+        let contents = deserialize_records_to_contents(parsed.items, cache_dir);
+        // 保存時は最新順（index 0 が最新）のため、逆順に push することで順序と重複排除・件数上限を維持する。
+        for content in contents.into_iter().take(self.max_items).rev() {
+            self.push(content);
+        }
+        Ok(())
+    }
+
+    /// 通常履歴ファイル（`history.toml`）を安全に削除する（シンボリックリンクは削除拒否）。
+    pub fn delete_history_file(path: &Path) -> Result<(), String> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(format!(
+                    "通常履歴ファイルのメタデータ取得に失敗しました ({}): {err}",
+                    path.display()
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "セキュリティ保護のため、シンボリックリンクの削除を拒否しました ({})",
+                path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "通常ファイルではないため削除を拒否しました ({})",
+                path.display()
+            ));
+        }
+        std::fs::remove_file(path).map_err(|err| {
+            format!(
+                "通常履歴ファイルの削除に失敗しました ({}): {err}",
+                path.display()
+            )
+        })
+    }
+
+    /// 通常履歴および定型句のいずれからも参照されていない孤立 PNG 画像キャッシュを削除する。
+    ///
+    /// 履歴から押し出されたスクリーンショット等がディスク上に残留するのを防ぐ。
+    pub fn gc_orphan_cached_images(&self, cache_dir: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(cache_dir) else {
+            return 0;
+        };
+
+        let live_hashes: HashSet<u64> = self
+            .items
+            .iter()
+            .chain(self.pinned_items.iter())
+            .filter(|item| matches!(item.content, ClipContent::Image { .. }))
+            .map(|item| item.hash)
+            .collect();
+
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(hex_part) = name
+                .strip_prefix("clipon_img_")
+                .and_then(|rest| rest.strip_suffix(".png"))
+            else {
+                continue;
+            };
+            if hex_part.len() != 16 {
+                continue;
+            }
+            let Ok(hash) = u64::from_str_radix(hex_part, 16) else {
+                continue;
+            };
+            if !live_hashes.contains(&hash) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// 現在の履歴件数を返す。
@@ -472,6 +503,216 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
     out
 }
 
+/// テキストに秘密鍵や主要クラウド・SaaSの API トークン等の機密情報が含まれているか判定する。
+///
+/// 通常履歴をディスクへ永続化する際の情報漏洩を防ぐためのヒューリスティックガード。
+pub fn is_sensitive_text(text: &str) -> bool {
+    // 1. PEM 形式の秘密鍵ヘッダ（SSH / TLS / PGP 等）
+    if (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----"))
+        || text.contains("-----BEGIN PGP PRIVATE KEY BLOCK-----")
+    {
+        return true;
+    }
+
+    // 2. トークン単位（空白・引用符・`=`・`:`・`,` 等で分割）で主要シークレット形式を検査する
+    for raw_token in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '=' | ':' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+    }) {
+        let token = raw_token.trim();
+        if token.len() < 16 {
+            continue;
+        }
+
+        // GitHub PAT / OAuth / App トークン
+        if let Some(rest) = token
+            .strip_prefix("ghp_")
+            .or_else(|| token.strip_prefix("gho_"))
+            .or_else(|| token.strip_prefix("ghu_"))
+            .or_else(|| token.strip_prefix("ghs_"))
+            .or_else(|| token.strip_prefix("ghr_"))
+            .or_else(|| token.strip_prefix("github_pat_"))
+        {
+            if rest.len() >= 20 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return true;
+            }
+        }
+
+        // OpenAI / Anthropic / Stripe 等のシークレットキー
+        if let Some(rest) = token
+            .strip_prefix("sk-proj-")
+            .or_else(|| token.strip_prefix("sk-ant-"))
+            .or_else(|| token.strip_prefix("sk_live_"))
+            .or_else(|| token.strip_prefix("sk_test_"))
+            .or_else(|| token.strip_prefix("rk_live_"))
+            .or_else(|| token.strip_prefix("sk-"))
+        {
+            if rest.len() >= 20
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return true;
+            }
+        }
+
+        // AWS アクセスキー ID (AKIA / ASIA + 16文字の大文字英数字)
+        if token.len() == 20
+            && (token.starts_with("AKIA") || token.starts_with("ASIA"))
+            && token[4..]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return true;
+        }
+
+        // Slack トークン
+        if let Some(rest) = token
+            .strip_prefix("xoxb-")
+            .or_else(|| token.strip_prefix("xoxp-"))
+            .or_else(|| token.strip_prefix("xoxa-"))
+            .or_else(|| token.strip_prefix("xoxr-"))
+            .or_else(|| token.strip_prefix("xoxs-"))
+        {
+            if rest.len() >= 12
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return true;
+            }
+        }
+
+        // GitLab Personal Access Token
+        if let Some(rest) = token.strip_prefix("glpat-") {
+            if rest.len() >= 16
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return true;
+            }
+        }
+
+        // Google API Key (AIza + 35文字)
+        if let Some(rest) = token.strip_prefix("AIza") {
+            if rest.len() == 35
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return true;
+            }
+        }
+
+        // JWT (eyJ... で始まる 3 セグメント Base64URL)
+        if token.starts_with("eyJ") && token.len() >= 36 {
+            let mut parts = token.split('.');
+            if let (Some(h), Some(p), Some(s), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                let is_b64url = |seg: &str| {
+                    !seg.is_empty()
+                        && seg
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+                };
+                if h.len() >= 10 && p.len() >= 10 && s.len() >= 10 && is_b64url(h) && is_b64url(p) && is_b64url(s) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// 履歴アイテム列を永続化用レコードへ変換する。
+/// `filter_sensitive_and_oversized` が `true` の場合、機密テキストと巨大テキストを除外する。
+fn serialize_items_to_records(
+    items: &[ClipItem],
+    cache_dir: &Path,
+    filter_sensitive_and_oversized: bool,
+) -> Result<Vec<PinnedRecord>, String> {
+    let mut records = Vec::with_capacity(items.len());
+    for item in items {
+        match &item.content {
+            ClipContent::Text(text) => {
+                if filter_sensitive_and_oversized
+                    && (text.len() > MAX_PERSISTED_TEXT_BYTES || is_sensitive_text(text))
+                {
+                    continue;
+                }
+                records.push(PinnedRecord::Text { text: text.clone() });
+            }
+            ClipContent::FilePaths(paths) => {
+                records.push(PinnedRecord::Files {
+                    uri_list: encode_uri_list(paths),
+                });
+            }
+            ClipContent::Image {
+                png_bytes,
+                width,
+                height,
+            } => {
+                let _ = ensure_cached_image_path(cache_dir, item.hash, png_bytes)?;
+                records.push(PinnedRecord::Image {
+                    hash_hex: format!("{:016x}", item.hash),
+                    width: *width,
+                    height: *height,
+                });
+            }
+        }
+    }
+    Ok(records)
+}
+
+/// 永続化レコード列を `ClipContent` 列へ復元する。
+fn deserialize_records_to_contents(
+    records: Vec<PinnedRecord>,
+    cache_dir: &Path,
+) -> Vec<ClipContent> {
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        match rec {
+            PinnedRecord::Text { text } => {
+                out.push(ClipContent::Text(text));
+            }
+            PinnedRecord::Files { uri_list } => {
+                let paths = parse_uri_list(&uri_list);
+                if !paths.is_empty() {
+                    out.push(ClipContent::FilePaths(paths));
+                }
+            }
+            PinnedRecord::Image {
+                hash_hex,
+                width,
+                height,
+            } => {
+                let trimmed = hash_hex.trim();
+                if trimmed.len() != 16 {
+                    continue;
+                }
+                let Ok(hash) = u64::from_str_radix(trimmed, 16) else {
+                    continue;
+                };
+                let img_path = cache_dir.join(format!("clipon_img_{hash:016x}.png"));
+                if let Ok(Some(png_bytes)) =
+                    read_file_secure_limited(&img_path, MAX_CACHED_IMAGE_BYTES)
+                {
+                    if !png_bytes.is_empty() {
+                        out.push(ClipContent::Image {
+                            png_bytes,
+                            width,
+                            height,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 画像キャッシュディレクトリ (`0700`) 内に `clipon_img_{hash:016x}.png` (`0600`) を原子的に生成または再利用し、パスを返す。
 pub fn ensure_cached_image_path(
     cache_dir: &Path,
@@ -484,51 +725,22 @@ pub fn ensure_cached_image_path(
         return Err("画像データが空のためキャッシュを作成できません".to_string());
     }
 
-    std::fs::create_dir_all(cache_dir).map_err(|err| {
-        format!(
-            "画像キャッシュディレクトリの作成に失敗しました ({}): {err}",
-            cache_dir.display()
-        )
-    })?;
-    std::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
-        format!(
-            "画像キャッシュディレクトリの権限設定 (0700) に失敗しました ({}): {err}",
-            cache_dir.display()
-        )
-    })?;
-
     let target_path = cache_dir.join(format!("clipon_img_{hash:016x}.png"));
-    if target_path.exists() {
-        let _ = std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o600));
-        return Ok(target_path);
+    if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "セキュリティ保護のため、シンボリックリンクの画像キャッシュは使用できません ({})",
+                target_path.display()
+            ));
+        }
+        if meta.file_type().is_file() {
+            let _ = std::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o600));
+            return Ok(target_path);
+        }
     }
 
-    let tmp_path = cache_dir.join(format!(
-        ".clipon_img_{hash:016x}.png.tmp.{}",
-        std::process::id()
-    ));
-    std::fs::write(&tmp_path, png_bytes).map_err(|err| {
-        format!(
-            "画像キャッシュ一時ファイルの書き込みに失敗しました ({}): {err}",
-            tmp_path.display()
-        )
-    })?;
-
-    if let Err(err) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "画像キャッシュ一時ファイルの権限設定 (0600) に失敗しました ({}): {err}",
-            tmp_path.display()
-        ));
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "画像キャッシュの原子的配置に失敗しました ({}): {err}",
-            target_path.display()
-        ));
-    }
+    atomic_write_file_secure(&target_path, png_bytes, true)?;
     Ok(target_path)
 }
 
@@ -876,5 +1088,185 @@ mod tests {
         assert!(!loaded_store.toggle_pin(text_content));
         assert!(!loaded_store.is_pinned_hash(text_hash));
         assert_eq!(loaded_store.pinned_items().len(), 2);
+    }
+
+    #[test]
+    fn history_roundtrip_persistence_preserves_order_and_respects_max_items() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("TempDir作成");
+        let history_path = dir.path().join("data").join("clipon").join("history.toml");
+        let cache_dir = dir.path().join("cache");
+
+        let mut store = HistoryStore::new(5);
+        let item1 = ClipContent::Text("1番目のコピー".to_string());
+        let item2 = ClipContent::FilePaths(vec![PathBuf::from("/tmp/sample.txt")]);
+        let item3 = ClipContent::Image {
+            png_bytes: b"\x89PNG\r\n\x1a\nhistory_img".to_vec(),
+            width: 100,
+            height: 50,
+        };
+        store.push(item1.clone());
+        store.push(item2.clone());
+        store.push(item3.clone());
+
+        store
+            .save_history_to_path(&history_path, &cache_dir)
+            .expect("通常履歴の保存成功");
+
+        // ディレクトリ 0700・ファイル 0600 を確認
+        let file_mode = std::fs::metadata(&history_path)
+            .expect("history.toml メタデータ")
+            .permissions()
+            .mode()
+            & 0o777;
+        let dir_mode = std::fs::metadata(history_path.parent().expect("親ディレクトリ"))
+            .expect("親ディレクトリメタデータ")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
+
+        // 最新順（item3 -> item2 -> item1）が保たれて復元されること
+        let mut loaded = HistoryStore::new(5);
+        loaded
+            .load_history_from_path(&history_path, &cache_dir)
+            .expect("通常履歴の読込成功");
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.items()[0].content, item3);
+        assert_eq!(loaded.items()[1].content, item2);
+        assert_eq!(loaded.items()[2].content, item1);
+
+        // max_items が小さい場合は最新の max_items 件だけ復元されること
+        let mut small_loaded = HistoryStore::new(2);
+        small_loaded
+            .load_history_from_path(&history_path, &cache_dir)
+            .expect("上限縮小時の読込成功");
+        assert_eq!(small_loaded.len(), 2);
+        assert_eq!(small_loaded.items()[0].content, item3);
+        assert_eq!(small_loaded.items()[1].content, item2);
+    }
+
+    #[test]
+    fn history_persistence_skips_sensitive_and_oversized_text() {
+        let dir = TempDir::new().expect("TempDir作成");
+        let history_path = dir.path().join("clipon").join("history.toml");
+        let cache_dir = dir.path().join("cache");
+
+        let mut store = HistoryStore::new(10);
+        let safe_text = ClipContent::Text("こんにちは ClipOn".to_string());
+        let github_token = ClipContent::Text(
+            "export GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234".to_string(),
+        );
+        let ssh_key = ClipContent::Text(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef\n-----END OPENSSH PRIVATE KEY-----"
+                .to_string(),
+        );
+        let oversized = ClipContent::Text("x".repeat(MAX_PERSISTED_TEXT_BYTES + 10));
+
+        store.push(safe_text.clone());
+        store.push(github_token);
+        store.push(ssh_key);
+        store.push(oversized);
+        assert_eq!(store.len(), 4, "メモリ上では4件保持される");
+
+        store
+            .save_history_to_path(&history_path, &cache_dir)
+            .expect("保存成功");
+
+        let mut loaded = HistoryStore::new(10);
+        loaded
+            .load_history_from_path(&history_path, &cache_dir)
+            .expect("読込成功");
+        assert_eq!(loaded.len(), 1, "機密テキストと巨大テキストは永続化されない");
+        assert_eq!(loaded.items()[0].content, safe_text);
+    }
+
+    #[test]
+    fn is_sensitive_text_detects_secrets_without_false_positives() {
+        // 検出すべき機密パターン
+        assert!(is_sensitive_text(
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIE..."
+        ));
+        assert!(is_sensitive_text(
+            "ghp_abcdefghijklmnopqrstuvwxyz1234567890"
+        ));
+        assert!(is_sensitive_text(
+            "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+        ));
+        assert!(is_sensitive_text("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"));
+        assert!(is_sensitive_text("xoxb-1234567890-1234567890-abcdefgh"));
+        assert!(is_sensitive_text("glpat-abcdefghij1234567890"));
+        assert!(is_sensitive_text(
+            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"
+        ));
+        assert!(is_sensitive_text(
+            "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        ));
+
+        // 誤検知してはいけない通常テキスト
+        assert!(!is_sensitive_text("おはようございます、旦那様！"));
+        assert!(!is_sensitive_text("https://github.com/2423gen-stack/clipon"));
+        assert!(!is_sensitive_text("cargo build --release"));
+        assert!(!is_sensitive_text("sk-short"));
+        assert!(!is_sensitive_text("AKIA123"));
+    }
+
+    #[test]
+    fn gc_orphan_cached_images_removes_unreferenced_pngs_only() {
+        let dir = TempDir::new().expect("TempDir作成");
+        let cache_dir = dir.path().join("cache");
+
+        let img_in_history = ClipContent::Image {
+            png_bytes: b"\x89PNG\r\n\x1a\nin_history".to_vec(),
+            width: 10,
+            height: 10,
+        };
+        let img_in_pinned = ClipContent::Image {
+            png_bytes: b"\x89PNG\r\n\x1a\nin_pinned".to_vec(),
+            width: 20,
+            height: 20,
+        };
+        let img_orphan_hash = 0xdead_beef_cafe_babe_u64;
+
+        let mut store = HistoryStore::new(5);
+        store.push(img_in_history.clone());
+        store.pin_content(img_in_pinned.clone());
+
+        let h_hist = ClipItem::content_hash(&img_in_history);
+        let h_pin = ClipItem::content_hash(&img_in_pinned);
+
+        let p_hist = ensure_cached_image_path(&cache_dir, h_hist, b"hist").expect("作成");
+        let p_pin = ensure_cached_image_path(&cache_dir, h_pin, b"pin").expect("作成");
+        let p_orphan = ensure_cached_image_path(&cache_dir, img_orphan_hash, b"old").expect("作成");
+        let p_unrelated = cache_dir.join("notes.txt");
+        std::fs::write(&p_unrelated, b"keep").expect("無関係ファイル作成");
+
+        let removed = store.gc_orphan_cached_images(&cache_dir);
+        assert_eq!(removed, 1);
+        assert!(p_hist.exists(), "通常履歴が参照する画像は保持");
+        assert!(p_pin.exists(), "定型句が参照する画像は保持");
+        assert!(!p_orphan.exists(), "孤立キャッシュ画像は削除される");
+        assert!(p_unrelated.exists(), "命名規則外のファイルは触らない");
+    }
+
+    #[test]
+    fn delete_history_file_removes_regular_file_and_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("TempDir作成");
+        let real = dir.path().join("history.toml");
+        let link = dir.path().join("history_link.toml");
+        std::fs::write(&real, b"items = []").expect("ファイル作成");
+        symlink(&real, &link).expect("シンボリックリンク作成");
+
+        assert!(HistoryStore::delete_history_file(&link).is_err());
+        assert!(real.exists());
+
+        HistoryStore::delete_history_file(&real).expect("通常ファイル削除成功");
+        assert!(!real.exists());
+        // 冪等性: 存在しないファイルを再削除しても Ok
+        HistoryStore::delete_history_file(&real).expect("未存在削除もOk");
     }
 }
