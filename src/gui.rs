@@ -102,6 +102,140 @@ pub fn switch_popup_tab_on_arrow(current: PopupTab, key: egui::Key) -> Option<Po
     }
 }
 
+/// ポップアップ内ショートカットキー文字列（例: `"F4"`, `"Space"`, `"Tab"`）を `egui::Key` へ解決する。
+///
+/// ポップアップの基本操作キー（`Escape`, `Enter`, 矢印キー）は予約済みとして拒否する。
+pub fn parse_popup_shortcut_key(raw: &str) -> Result<egui::Key, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("キー名が空です".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let key = match lower.as_str() {
+        "escape" | "esc" | "enter" | "return" | "up" | "down" | "left" | "right" => {
+            return Err(format!(
+                "'{trimmed}' はポップアップ基本操作の予約キーのため指定できません"
+            ));
+        }
+        "space" => egui::Key::Space,
+        "tab" => egui::Key::Tab,
+        "insert" | "ins" => egui::Key::Insert,
+        "delete" | "del" => egui::Key::Delete,
+        "backspace" => egui::Key::Backspace,
+        "home" => egui::Key::Home,
+        "end" => egui::Key::End,
+        "pageup" => egui::Key::PageUp,
+        "pagedown" => egui::Key::PageDown,
+        "f1" => egui::Key::F1,
+        "f2" => egui::Key::F2,
+        "f3" => egui::Key::F3,
+        "f4" => egui::Key::F4,
+        "f5" => egui::Key::F5,
+        "f6" => egui::Key::F6,
+        "f7" => egui::Key::F7,
+        "f8" => egui::Key::F8,
+        "f9" => egui::Key::F9,
+        "f10" => egui::Key::F10,
+        "f11" => egui::Key::F11,
+        "f12" => egui::Key::F12,
+        "a" => egui::Key::A,
+        "b" => egui::Key::B,
+        "c" => egui::Key::C,
+        "d" => egui::Key::D,
+        "e" => egui::Key::E,
+        "f" => egui::Key::F,
+        "g" => egui::Key::G,
+        "h" => egui::Key::H,
+        "i" => egui::Key::I,
+        "j" => egui::Key::J,
+        "k" => egui::Key::K,
+        "l" => egui::Key::L,
+        "m" => egui::Key::M,
+        "n" => egui::Key::N,
+        "o" => egui::Key::O,
+        "p" => egui::Key::P,
+        "q" => egui::Key::Q,
+        "r" => egui::Key::R,
+        "s" => egui::Key::S,
+        "t" => egui::Key::T,
+        "u" => egui::Key::U,
+        "v" => egui::Key::V,
+        "w" => egui::Key::W,
+        "x" => egui::Key::X,
+        "y" => egui::Key::Y,
+        "z" => egui::Key::Z,
+        "0" => egui::Key::Num0,
+        "1" => egui::Key::Num1,
+        "2" => egui::Key::Num2,
+        "3" => egui::Key::Num3,
+        "4" => egui::Key::Num4,
+        "5" => egui::Key::Num5,
+        "6" => egui::Key::Num6,
+        "7" => egui::Key::Num7,
+        "8" => egui::Key::Num8,
+        "9" => egui::Key::Num9,
+        _ => return Err(format!("未対応のポップアップキー名です: '{trimmed}'")),
+    };
+    Ok(key)
+}
+
+/// ポップアップ表示中の単一キー押下から排他的に決定されるアクション。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKeyAction {
+    /// ポップアップを閉じる (`Esc`)。
+    Close,
+    /// タブを切り替える (`←` / `→`)。
+    SwitchTab(PopupTab),
+    /// 設定画面を開く（既定: `F4`）。
+    OpenSettings,
+    /// 選択中インデックスのアイテムを定型句固定／解除する（既定: `Space`）。
+    TogglePinSelected(usize),
+    /// 選択行を上下に移動する (`↑` / `↓`)。
+    MoveSelection(isize),
+    /// 指定インデックスのアイテムを確定して貼り付ける (`Enter` / `1-9, a-z`)。
+    Confirm(usize),
+}
+
+/// ポップアップ表示中の単一キー押下イベントを厳格な排他優先順位で [`PopupKeyAction`] へ解決する。
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_popup_key_action(
+    key: egui::Key,
+    repeat: bool,
+    modifiers: egui::Modifiers,
+    current_tab: PopupTab,
+    selected_index: usize,
+    item_count: usize,
+    settings_key: egui::Key,
+    pin_key: egui::Key,
+) -> Option<PopupKeyAction> {
+    if key == egui::Key::Escape {
+        return Some(PopupKeyAction::Close);
+    }
+    if let Some(target_tab) = switch_popup_tab_on_arrow(current_tab, key) {
+        return Some(PopupKeyAction::SwitchTab(target_tab));
+    }
+    if !repeat && modifiers.is_none() && key == settings_key {
+        return Some(PopupKeyAction::OpenSettings);
+    }
+    if !repeat && modifiers.is_none() && key == pin_key {
+        return (item_count > 0)
+            .then(|| PopupKeyAction::TogglePinSelected(selected_index.min(item_count - 1)));
+    }
+    match key {
+        egui::Key::ArrowDown => Some(PopupKeyAction::MoveSelection(1)),
+        egui::Key::ArrowUp => Some(PopupKeyAction::MoveSelection(-1)),
+        egui::Key::Enter if !repeat => {
+            (item_count > 0).then(|| PopupKeyAction::Confirm(selected_index.min(item_count - 1)))
+        }
+        _ if !repeat && modifiers.is_none() => {
+            let ch = egui_key_to_shortcut_char(key)?;
+            let idx = index_for_shortcut_char(ch)?;
+            (idx < item_count).then_some(PopupKeyAction::Confirm(idx))
+        }
+        _ => None,
+    }
+}
+
 /// GUI とバックグラウンドワーカー間で共有するアプリケーション状態。
 pub struct AppState {
     /// 現在のアプリケーション設定。
@@ -631,6 +765,7 @@ impl ClipOnApp {
             {
                 eprintln!("ClipOn 警告: 定型句の保存に失敗しました: {err}");
             }
+            let _ = guard.gc_orphan_cached_images(&self.shared.cache_dir);
         }
         self.refresh_history_snapshot();
     }
@@ -891,9 +1026,23 @@ impl ClipOnApp {
     /// ポップアップ表示時のキーボード入力およびフォーカス喪失を処理する。
     fn handle_popup_input(&mut self, ctx: &egui::Context) -> Option<usize> {
         let mut close_requested = false;
+        let mut open_settings_requested = false;
+        let mut toggle_pin_index: Option<usize> = None;
         let mut confirmed_index: Option<usize> = None;
         let mut switched_tab: Option<PopupTab> = None;
+        let mut consumed_keys: Vec<(egui::Modifiers, egui::Key)> = Vec::new();
         let len = self.active_tab_items().len();
+        let (settings_key, pin_key) = self
+            .shared
+            .config
+            .lock()
+            .map(|cfg| {
+                (
+                    parse_popup_shortcut_key(&cfg.popup.settings_key).unwrap_or(egui::Key::F4),
+                    parse_popup_shortcut_key(&cfg.popup.pin_key).unwrap_or(egui::Key::Space),
+                )
+            })
+            .unwrap_or((egui::Key::F4, egui::Key::Space));
 
         ctx.input(|i| {
             for event in &i.events {
@@ -905,51 +1054,79 @@ impl ClipOnApp {
                     ..
                 } = event
                 {
-                    if let Some(target_tab) = switch_popup_tab_on_arrow(self.popup_tab, *key) {
-                        switched_tab = Some(target_tab);
-                        return;
-                    }
-                    match key {
-                        egui::Key::Escape => {
-                            close_requested = true;
-                            return;
-                        }
-                        egui::Key::ArrowDown => {
-                            self.selected_index = move_selection(self.selected_index, 1, len);
-                            self.scroll_to_selection = true;
-                        }
-                        egui::Key::ArrowUp => {
-                            self.selected_index = move_selection(self.selected_index, -1, len);
-                            self.scroll_to_selection = true;
-                        }
-                        egui::Key::Enter if !*repeat => {
-                            if len > 0 {
-                                confirmed_index = Some(self.selected_index.min(len - 1));
+                    if let Some(action) = resolve_popup_key_action(
+                        *key,
+                        *repeat,
+                        *modifiers,
+                        self.popup_tab,
+                        self.selected_index,
+                        len,
+                        settings_key,
+                        pin_key,
+                    ) {
+                        consumed_keys.push((*modifiers, *key));
+                        match action {
+                            PopupKeyAction::Close => {
+                                close_requested = true;
+                                return;
+                            }
+                            PopupKeyAction::SwitchTab(target_tab) => {
+                                switched_tab = Some(target_tab);
+                                return;
+                            }
+                            PopupKeyAction::OpenSettings => {
+                                open_settings_requested = true;
+                                return;
+                            }
+                            PopupKeyAction::TogglePinSelected(idx) => {
+                                toggle_pin_index = Some(idx);
+                                return;
+                            }
+                            PopupKeyAction::MoveSelection(delta) => {
+                                self.selected_index = move_selection(self.selected_index, delta, len);
+                                self.scroll_to_selection = true;
+                            }
+                            PopupKeyAction::Confirm(idx) => {
+                                confirmed_index = Some(idx);
                                 return;
                             }
                         }
-                        _ if !*repeat && modifiers.is_none() => {
-                            if let Some(ch) = egui_key_to_shortcut_char(*key) {
-                                if let Some(idx) = index_for_shortcut_char(ch) {
-                                    if idx < len {
-                                        confirmed_index = Some(idx);
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
         });
 
+        // 処理済みキーイベントを egui から消費し、直前にクリックしたボタン等への
+        // Space / Tab / Enter 二重発火（トグル相殺や意図しないボタン押下）を完全に防止する。
+        if !consumed_keys.is_empty() {
+            ctx.input_mut(|i| {
+                for (modifiers, key) in consumed_keys {
+                    i.consume_key(modifiers, key);
+                }
+            });
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+
+        if close_requested {
+            self.hide_window(ctx);
+            return None;
+        }
+        if open_settings_requested {
+            self.open_settings(ctx);
+            return None;
+        }
         if let Some(tab) = switched_tab {
             self.switch_popup_tab(ctx, tab);
             return None;
         }
-        if close_requested {
-            self.hide_window(ctx);
+        if let Some(idx) = toggle_pin_index {
+            if let Some(item) = self.active_tab_items().get(idx).cloned() {
+                self.toggle_item_pin(&item);
+            }
             return None;
         }
         if confirmed_index.is_some() {
@@ -1023,12 +1200,18 @@ impl ClipOnApp {
             return;
         }
 
-        let lang = self
+        let (lang, settings_key_label, pin_key_label) = self
             .shared
             .config
             .lock()
-            .map(|cfg| cfg.ui.language)
-            .unwrap_or(UiLanguage::Ja);
+            .map(|cfg| {
+                (
+                    cfg.ui.language,
+                    cfg.popup.settings_key.clone(),
+                    cfg.popup.pin_key.clone(),
+                )
+            })
+            .unwrap_or_else(|_| (UiLanguage::Ja, "F4".to_string(), "Space".to_string()));
         let mut clicked_index: Option<usize> = None;
         let mut pin_toggled_item: Option<ClipItem> = None;
         let mut requested_tab: Option<PopupTab> = None;
@@ -1277,15 +1460,15 @@ impl ClipOnApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
+                    let hint_text = match lang {
+                        UiLanguage::Ja => format!("←→:タブ / {pin_key_label}:固定 / ↑↓+Enter"),
+                        UiLanguage::En => format!("←→:Tab / {pin_key_label}:Pin / ↑↓+Enter"),
+                    };
                     let hint_resp = ui.add(
                         egui::Label::new(
-                            egui::RichText::new(tr(
-                                lang,
-                                "←→:タブ / ↑↓+Enter / 1-9,a-z で貼付",
-                                "←→:Tab / ↑↓+Enter / 1-9,a-z to paste",
-                            ))
-                            .small()
-                            .color(ui.visuals().weak_text_color()),
+                            egui::RichText::new(hint_text)
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
                         )
                         .sense(egui::Sense::drag()),
                     );
@@ -1294,15 +1477,16 @@ impl ClipOnApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .small_button(tr(lang, "✕ 閉じる", "✕ Close"))
+                            .small_button(tr(lang, "Esc 閉じる", "Esc Close"))
                             .clicked()
                         {
                             close_clicked = true;
                         }
-                        if ui
-                            .small_button(tr(lang, "⚙ 設定", "⚙ Settings"))
-                            .clicked()
-                        {
+                        let settings_btn_label = match lang {
+                            UiLanguage::Ja => format!("⚙ 設定 ({settings_key_label})"),
+                            UiLanguage::En => format!("⚙ Settings ({settings_key_label})"),
+                        };
+                        if ui.small_button(settings_btn_label).clicked() {
                             open_settings_clicked = true;
                         }
                     });
@@ -1400,8 +1584,10 @@ impl ClipOnApp {
             self.shared.keyhook.stop_capture();
         }
 
+        // 記憶済みのポップアップ座標のみを引き継ぎ、設定画面で編集したショートカットキー設定は保持する。
         if let Ok(cfg_guard) = self.shared.config.lock() {
-            draft.config.popup = cfg_guard.popup.clone();
+            draft.config.popup.pos_x = cfg_guard.popup.pos_x;
+            draft.config.popup.pos_y = cfg_guard.popup.pos_y;
         }
         draft.config.sanitize();
 
@@ -1411,6 +1597,43 @@ impl ClipOnApp {
                 UiLanguage::Ja => format!("貼り付けキーの指定が不正です: {err}"),
                 UiLanguage::En => format!("Invalid paste key shortcut: {err}"),
             });
+            self.settings = Some(draft);
+            return;
+        }
+        let settings_k = match parse_popup_shortcut_key(&draft.config.popup.settings_key) {
+            Ok(k) => k,
+            Err(err) => {
+                let lang = draft.config.ui.language;
+                draft.error_message = Some(match lang {
+                    UiLanguage::Ja => format!("設定画面ショートカットキーの指定が不正です: {err}"),
+                    UiLanguage::En => format!("Invalid settings shortcut key: {err}"),
+                });
+                self.settings = Some(draft);
+                return;
+            }
+        };
+        let pin_k = match parse_popup_shortcut_key(&draft.config.popup.pin_key) {
+            Ok(k) => k,
+            Err(err) => {
+                let lang = draft.config.ui.language;
+                draft.error_message = Some(match lang {
+                    UiLanguage::Ja => format!("ピン留めショートカットキーの指定が不正です: {err}"),
+                    UiLanguage::En => format!("Invalid pin shortcut key: {err}"),
+                });
+                self.settings = Some(draft);
+                return;
+            }
+        };
+        if settings_k == pin_k {
+            let lang = draft.config.ui.language;
+            draft.error_message = Some(
+                tr(
+                    lang,
+                    "設定を開くキーと定型句固定キーには異なるキーを指定してください",
+                    "Settings key and Pin toggle key must be different",
+                )
+                .to_string(),
+            );
             self.settings = Some(draft);
             return;
         }
@@ -1626,13 +1849,47 @@ impl ClipOnApp {
                         if ui
                             .button(tr(
                                 lang,
-                                "🗑️ 通常履歴を今すぐ全消去（保存ファイルも削除）",
-                                "🗑️ Clear All History Now (Also Removes Saved File)",
+                                "🗑 通常履歴を今すぐ全消去（保存ファイルも削除）",
+                                "🗑 Clear All History Now (Also Removes Saved File)",
                             ))
                             .clicked()
                         {
                             clear_history_now = true;
                         }
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "ポップアップ内ショートカット",
+                                "Popup Shortcuts",
+                            ))
+                            .strong(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(tr(lang, "設定を開くキー:", "Open Settings Key:"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.config.popup.settings_key)
+                                    .desired_width(80.0),
+                            );
+                            for preset in ["F4", "F2", "F10"] {
+                                if ui.small_button(preset).clicked() {
+                                    draft.config.popup.settings_key = preset.to_string();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(tr(lang, "定型句固定 (📌) キー:", "Pin Toggle (📌) Key:"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.config.popup.pin_key)
+                                    .desired_width(80.0),
+                            );
+                            for preset in ["Space", "Tab", "Insert"] {
+                                if ui.small_button(preset).clicked() {
+                                    draft.config.popup.pin_key = preset.to_string();
+                                }
+                            }
+                        });
 
                         ui.add_space(2.0);
                         ui.checkbox(
@@ -1750,8 +2007,8 @@ impl ClipOnApp {
                             ui.label(
                                 egui::RichText::new(tr(
                                     lang,
-                                    "⚠️ X11フォールバック中（Wayland上の他アプリでは Shift×2 等が反応しません）",
-                                    "⚠️ X11 fallback active (double-tap won't trigger over Wayland apps)",
+                                    "⚠ X11フォールバック中（Wayland上の他アプリでは Shift×2 等が反応しません）",
+                                    "⚠ X11 fallback active (double-tap won't trigger over Wayland apps)",
                                 ))
                                 .small(),
                             );
@@ -2063,6 +2320,114 @@ mod tests {
         assert_eq!(
             switch_popup_tab_on_arrow(PopupTab::History, egui::Key::ArrowDown),
             None
+        );
+    }
+
+    #[test]
+    fn parse_popup_shortcut_key_handles_valid_and_reserved_keys() {
+        assert_eq!(parse_popup_shortcut_key("F4"), Ok(egui::Key::F4));
+        assert_eq!(parse_popup_shortcut_key("f10"), Ok(egui::Key::F10));
+        assert_eq!(parse_popup_shortcut_key("Space"), Ok(egui::Key::Space));
+        assert_eq!(parse_popup_shortcut_key("tab"), Ok(egui::Key::Tab));
+        assert_eq!(parse_popup_shortcut_key("Insert"), Ok(egui::Key::Insert));
+
+        // 予約済み基本操作キーや空文字・未知キーは拒否する
+        assert!(parse_popup_shortcut_key("").is_err());
+        assert!(parse_popup_shortcut_key("Escape").is_err());
+        assert!(parse_popup_shortcut_key("Enter").is_err());
+        assert!(parse_popup_shortcut_key("Up").is_err());
+        assert!(parse_popup_shortcut_key("UnknownKey").is_err());
+    }
+
+    #[test]
+    fn resolve_popup_key_action_enforces_exclusive_priority_and_bounds() {
+        let none = egui::Modifiers::NONE;
+
+        // 既定の F4 で設定を開く
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::F4,
+                false,
+                none,
+                PopupTab::History,
+                0,
+                5,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            Some(PopupKeyAction::OpenSettings)
+        );
+        // リピートや修飾付き F4 は誤発火しない
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::F4,
+                true,
+                none,
+                PopupTab::History,
+                0,
+                5,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            None
+        );
+
+        // 既定の Space で現在選択中の行をピン留めトグル
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::Space,
+                false,
+                none,
+                PopupTab::History,
+                2,
+                5,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            Some(PopupKeyAction::TogglePinSelected(2))
+        );
+        // 範囲外インデックスでも安全に末尾へクランプされる
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::Space,
+                false,
+                none,
+                PopupTab::Pinned,
+                10,
+                3,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            Some(PopupKeyAction::TogglePinSelected(2))
+        );
+        // リストが空なら Space でも安全に None
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::Space,
+                false,
+                none,
+                PopupTab::Pinned,
+                0,
+                0,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            None
+        );
+
+        // Esc は常に閉じるが最優先
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::Escape,
+                false,
+                none,
+                PopupTab::History,
+                0,
+                5,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            Some(PopupKeyAction::Close)
         );
     }
 }

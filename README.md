@@ -117,6 +117,13 @@ clipon --help       Print CLI help
 
 ### Changelog
 
+#### v1.3.0 — Popup Keyboard Shortcuts (`F4` / `Space` / `Esc`) & Missing-Glyph Cleanup
+- **Fixed Missing-Glyph Tofu (`□`) Characters Across the UI**:
+  - Removed Unicode variation selector `U+FE0F` from `🖼 [Image ...]` (`src/history.rs`) and settings labels (`🗑`, `⚠`), replaced `↵` line-break markers with ` / `, and replaced the missing `✕` glyph on the Close button with **`Esc Close`** (`Esc 閉じる`).
+- **Customizable Popup Shortcuts (`F4` for Settings, `Space` for 📌 Pin Toggle)**:
+  - Press **`F4`** (configurable via `popup.settings_key` or Settings UI) while the popup is open to jump straight to Settings (`⚙ Settings (F4)`).
+  - Press **`Space`** (configurable via `popup.pin_key` or Settings UI) to pin/unpin the currently highlighted row without touching the mouse, with strict `egui` key consumption and focus release preventing double-activation.
+
 #### v1.2.1 — Secure Persistent Clipboard History & Secret-Leakage Protection
 - **Persistent Normal History Across Reboots**: Regular clipboard history is now automatically saved up to `max_items` and restored on startup (`~/.local/share/clipon/history.toml`, separated from `~/.config` to avoid accidental dotfiles sync leakage).
 - **Hardened File I/O (`O_CREAT | O_EXCL` + `0700` / `0600`)**: All atomic writes create temporary files strictly with `0600` from creation (`create_new(true)` + `mode(0o600)` + `sync_all`), enforce `0700` on private directories, and reject symlinks and oversized files on both read and write to prevent TOCTOU, symlink attacks, and DoS.
@@ -234,8 +241,10 @@ file_mode = "path"  # ファイル選択時: "path" (絶対パス文字列) | "f
 image_mode = "image" # 画像選択時: "image" (画像データ) | "path" (キャッシュPNGパス)
 
 [popup]
-pos_x = 640         # 前回閉じたポップアップ X 座標 (未設定時は自動配置)
-pos_y = 320         # 前回閉じたポップアップ Y 座標
+pos_x = 640             # 前回閉じたポップアップ X 座標 (未設定時は自動配置)
+pos_y = 320             # 前回閉じたポップアップ Y 座標
+settings_key = "F4"     # ポップアップ内で設定画面を開くショートカットキー (既定: "F4")
+pin_key = "Space"       # ポップアップ内で選択行を定型句固定/解除するショートカットキー (既定: "Space")
 
 [ui]
 language = "ja"     # UI表示言語: "ja" (日本語) | "en" (English)
@@ -244,6 +253,13 @@ language = "ja"     # UI表示言語: "ja" (日本語) | "en" (English)
 ---
 
 ### 更新履歴 (Changelog)
+
+#### v1.3.0 — 文字化け（豆腐 `□`）一掃 ＆ ポップアップ内ショートカット（`F4` / `Space` / `Esc`）対応
+- **UI 内の文字化け（豆腐 `□`）を完全解消**:
+  - 画像ラベル `🖼️` や設定画面の絵文字に含まれていた不可視異体字セレクタ（`U+FE0F`）を除去し、改行表示の `↵` を ` / ` へ、閉じるボタンの `✕` を **`Esc 閉じる`** 表記へ刷新しました。
+- **ポップアップ内ショートカット割り当て（既定 `F4` / `Space`・設定画面から変更可能）**:
+  - ポップアップ表示中に **`F4`** キーで設定画面を開けるようになりました（ボタンも `⚙ 設定 (F4)` と連動表示）。
+  - 選択（ハイライト）中の履歴行に対して **`Space`** キーを押すだけで、`📌` 定型句の固定／解除をワンタッチで行えるようになりました（キー消費＆フォーカス解放により、`egui` ボタンとの二重発火・トグル相殺も完全に防止）。
 
 #### v1.2.1 — 通常履歴のセキュア永続化 ＆ 機密情報漏洩防御アップデート
 - **PC再起動後の通常履歴自動復元 (`~/.local/share/clipon/history.toml`)**: 定型句に登録していない通常のクリップボード履歴も、設定上限（`max_items`）まで自動保存され、PC再起動後もそのまま復元されるようになりました。dotfiles 同期等での誤公開を防ぐため、設定ファイル（`~/.config/clipon/`）とは分離した XDG データ領域へ保存します。

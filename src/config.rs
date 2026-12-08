@@ -21,6 +21,10 @@ const MAX_MAX_ITEMS: usize = 500;
 const DEFAULT_TRIGGER_KEY: &str = "Shift";
 /// デフォルトの貼り付けキー表記。
 const DEFAULT_PASTE_KEY: &str = "Ctrl+v";
+/// ポップアップ表示中に設定画面を開くデフォルトショートカットキー。
+pub const DEFAULT_POPUP_SETTINGS_KEY: &str = "F4";
+/// ポップアップ表示中に選択行を定型句固定／解除するデフォルトショートカットキー。
+pub const DEFAULT_POPUP_PIN_KEY: &str = "Space";
 
 /// アプリケーション全体の設定。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,14 +108,29 @@ pub struct MediaConfig {
     pub image_mode: ImageMode,
 }
 
-/// ポップアップウィンドウの表示位置記憶設定。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// ポップアップウィンドウの表示位置記憶およびポップアップ内ショートカット設定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PopupConfig {
     /// 前回閉じたときの X 座標（論理ピクセル）。`None` の場合は自動配置。
     pub pos_x: Option<i32>,
     /// 前回閉じたときの Y 座標（論理ピクセル）。`None` の場合は自動配置。
     pub pos_y: Option<i32>,
+    /// ポップアップ内で設定画面を開くショートカットキー（既定: `"F4"`）。
+    pub settings_key: String,
+    /// ポップアップ内で選択中の履歴行を定型句固定／解除するショートカットキー（既定: `"Space"`）。
+    pub pin_key: String,
+}
+
+impl Default for PopupConfig {
+    fn default() -> Self {
+        Self {
+            pos_x: None,
+            pos_y: None,
+            settings_key: DEFAULT_POPUP_SETTINGS_KEY.to_string(),
+            pin_key: DEFAULT_POPUP_PIN_KEY.to_string(),
+        }
+    }
 }
 
 /// UI の表示言語。
@@ -183,6 +202,32 @@ impl AppConfig {
             self.paste.paste_key = DEFAULT_PASTE_KEY.to_string();
         } else {
             self.paste.paste_key = trimmed_paste.to_string();
+        }
+
+        let trimmed_settings_key = self.popup.settings_key.trim();
+        if trimmed_settings_key.is_empty() {
+            self.popup.settings_key = DEFAULT_POPUP_SETTINGS_KEY.to_string();
+        } else {
+            self.popup.settings_key = trimmed_settings_key.to_string();
+        }
+
+        let trimmed_pin_key = self.popup.pin_key.trim();
+        if trimmed_pin_key.is_empty() {
+            self.popup.pin_key = DEFAULT_POPUP_PIN_KEY.to_string();
+        } else {
+            self.popup.pin_key = trimmed_pin_key.to_string();
+        }
+
+        // 設定キーとピン留めキーが同一キー（Insert/Ins, Delete/Del 等のエイリアス含む）で
+        // 衝突している場合は安全な代替へ自動分離する。
+        if normalize_popup_key_alias(&self.popup.settings_key)
+            == normalize_popup_key_alias(&self.popup.pin_key)
+        {
+            if normalize_popup_key_alias(&self.popup.settings_key) == "space" {
+                self.popup.pin_key = DEFAULT_POPUP_SETTINGS_KEY.to_string();
+            } else {
+                self.popup.pin_key = DEFAULT_POPUP_PIN_KEY.to_string();
+            }
         }
     }
 
@@ -293,6 +338,15 @@ pub fn render_desktop_entry(exec_path: &Path) -> String {
          Categories=Utility;\n\
          X-GNOME-Autostart-enabled=true\n"
     )
+}
+
+/// ポップアップ内ショートカットキー名の比較用正規化（エイリアス `ins`/`del` 統一）を行う。
+fn normalize_popup_key_alias(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ins" => "insert".to_string(),
+        "del" => "delete".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// ユーザー設定ディレクトリ（通常 `~/.config`）を取得する。
@@ -569,6 +623,8 @@ mod tests {
         assert_eq!(cfg.media.image_mode, ImageMode::Image);
         assert_eq!(cfg.popup.pos_x, None);
         assert_eq!(cfg.popup.pos_y, None);
+        assert_eq!(cfg.popup.settings_key, "F4");
+        assert_eq!(cfg.popup.pin_key, "Space");
         assert_eq!(cfg.ui.language, UiLanguage::Ja);
     }
 
@@ -592,6 +648,8 @@ mod tests {
         custom.media.image_mode = ImageMode::Path;
         custom.popup.pos_x = Some(640);
         custom.popup.pos_y = Some(320);
+        custom.popup.settings_key = "F2".to_string();
+        custom.popup.pin_key = "Tab".to_string();
         custom.ui.language = UiLanguage::En;
 
         custom.save_to_path(&path).expect("保存成功");
@@ -644,6 +702,37 @@ max_items = 5000
         assert_eq!(loaded_upper.trigger.tap_count, 3);
         assert_eq!(loaded_upper.trigger.interval_ms, 2000);
         assert_eq!(loaded_upper.history.max_items, 500);
+
+        // ポップアップ内ショートカットの空文字・衝突キーが安全に正規化されること
+        std::fs::write(
+            &path,
+            r#"
+[popup]
+settings_key = "   "
+pin_key = "F4"
+"#,
+        )
+        .expect("衝突TOML書き込み");
+        let loaded_popup = AppConfig::load_from_path(&path).expect("読込成功");
+        assert_eq!(loaded_popup.popup.settings_key, "F4");
+        assert_eq!(
+            loaded_popup.popup.pin_key, "Space",
+            "settings_key と衝突した pin_key は自動分離されるべき"
+        );
+
+        // エイリアス同士の衝突（Insert / Ins）も自動分離されること
+        std::fs::write(
+            &path,
+            r#"
+[popup]
+settings_key = "Insert"
+pin_key = "Ins"
+"#,
+        )
+        .expect("エイリアス衝突TOML書き込み");
+        let loaded_alias = AppConfig::load_from_path(&path).expect("読込成功");
+        assert_eq!(loaded_alias.popup.settings_key, "Insert");
+        assert_eq!(loaded_alias.popup.pin_key, "Space");
     }
 
     #[test]

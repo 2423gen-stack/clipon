@@ -64,7 +64,7 @@ impl ClipItem {
     /// 指定された表示言語に応じた UI 一覧向けの短縮表示ラベルを生成する。
     pub fn display_label_for_lang(&self, max_chars: usize, lang: UiLanguage) -> String {
         let raw_label = match &self.content {
-            ClipContent::Text(text) => text.replace("\r\n", "↵").replace(['\n', '\r'], "↵"),
+            ClipContent::Text(text) => text.replace("\r\n", " / ").replace(['\n', '\r'], " / "),
             ClipContent::FilePaths(paths) => {
                 if let Some(first) = paths.first() {
                     let name = first
@@ -84,8 +84,8 @@ impl ClipItem {
                 }
             }
             ClipContent::Image { width, height, .. } => match lang {
-                UiLanguage::Ja => format!("🖼️ [画像 {width}x{height}]"),
-                UiLanguage::En => format!("🖼️ [Image {width}x{height}]"),
+                UiLanguage::Ja => format!("🖼 [画像 {width}x{height}]"),
+                UiLanguage::En => format!("🖼 [Image {width}x{height}]"),
             },
         };
 
@@ -916,10 +916,12 @@ mod tests {
             hash: 1,
             content: ClipContent::Text("1行目\n2行目\r\nあいうえおかきくけこ".to_string()),
         };
-        let label = text_item.display_label(10);
-        assert!(label.contains('↵'));
-        assert!(label.chars().count() <= 10);
-        assert_eq!(label, "1行目↵2行目↵あ…");
+        let label = text_item.display_label(14);
+        assert!(label.contains(" / "));
+        assert!(!label.contains('\u{fe0f}'));
+        assert!(!label.contains('↵'));
+        assert!(label.chars().count() <= 14);
+        assert_eq!(label, "1行目 / 2行目 / あ…");
 
         let single_file = ClipItem {
             id: 2,
@@ -948,11 +950,12 @@ mod tests {
                 height: 1080,
             },
         };
-        assert_eq!(image_item.display_label(60), "🖼️ [画像 1920x1080]");
-        assert_eq!(
-            image_item.display_label_for_lang(60, UiLanguage::En),
-            "🖼️ [Image 1920x1080]"
-        );
+        let ja_img = image_item.display_label(60);
+        let en_img = image_item.display_label_for_lang(60, UiLanguage::En);
+        assert_eq!(ja_img, "🖼 [画像 1920x1080]");
+        assert_eq!(en_img, "🖼 [Image 1920x1080]");
+        assert!(!ja_img.contains('\u{fe0f}'));
+        assert!(!en_img.contains('\u{fe0f}'));
     }
 
     #[test]
