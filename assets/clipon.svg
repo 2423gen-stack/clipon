@@ -1,32 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%" filterUnits="userSpaceOnUse">
-      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-opacity="0.3"/>
-    </filter>
+    <radialGradient id="bgCore" cx="50%" cy="42%" r="58%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </radialGradient>
+    <linearGradient id="rustGear" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#fb923c"/>
+      <stop offset="45%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#9a3412"/>
+    </linearGradient>
+    <linearGradient id="rustInner" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#7c2d12"/>
+    </linearGradient>
     <linearGradient id="boardGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="0%" stop-color="#0ea5e9"/>
       <stop offset="100%" stop-color="#0369a1"/>
     </linearGradient>
-    <linearGradient id="clipGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+    <linearGradient id="clipMetal" x1="0%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#f8fafc"/>
-      <stop offset="100%" stop-color="#cbd5e1"/>
+      <stop offset="55%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
     </linearGradient>
+    <filter id="dropShadow" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="8" stdDeviation="9" flood-color="#020617" flood-opacity="0.55"/>
+    </filter>
   </defs>
 
-  <!-- Board Base -->
-  <rect x="20" y="18" width="88" height="96" rx="14" fill="url(#boardGrad)" filter="url(#shadow)" stroke="#0f172a" stroke-width="3"/>
+  <!-- 背景: Rust風 歯車シルエット -->
+  <path d="M 237.73,48.80 L 243.84,14.31 L 268.16,14.31 L 274.27,48.80 L 302.65,53.30 L 319.12,22.38 L 342.25,29.89 L 337.41,64.59 L 363.00,77.63 L 388.23,53.32 L 407.90,67.61 L 392.57,99.12 L 412.88,119.43 L 444.39,104.10 L 458.68,123.77 L 434.37,149.00 L 447.41,174.59 L 482.11,169.75 L 489.62,192.88 L 458.70,209.35 L 463.20,237.73 L 497.69,243.84 L 497.69,268.16 L 463.20,274.27 L 458.70,302.65 L 489.62,319.12 L 482.11,342.25 L 447.41,337.41 L 434.37,363.00 L 458.68,388.23 L 444.39,407.90 L 412.88,392.57 L 392.57,412.88 L 407.90,444.39 L 388.23,458.68 L 363.00,434.37 L 337.41,447.41 L 342.25,482.11 L 319.12,489.62 L 302.65,458.70 L 274.27,463.20 L 268.16,497.69 L 243.84,497.69 L 237.73,463.20 L 209.35,458.70 L 192.88,489.62 L 169.75,482.11 L 174.59,447.41 L 149.00,434.37 L 123.77,458.68 L 104.10,444.39 L 119.43,412.88 L 99.12,392.57 L 67.61,407.90 L 53.32,388.23 L 77.63,363.00 L 64.59,337.41 L 29.89,342.25 L 22.38,319.12 L 53.30,302.65 L 48.80,274.27 L 14.31,268.16 L 14.31,243.84 L 48.80,237.73 L 53.30,209.35 L 22.38,192.88 L 29.89,169.75 L 64.59,174.59 L 77.63,149.00 L 53.32,123.77 L 67.61,104.10 L 99.12,119.43 L 119.43,99.12 L 104.10,67.61 L 123.77,53.32 L 149.00,77.63 L 174.59,64.59 L 169.75,29.89 L 192.88,22.38 L 209.35,53.30 Z" fill="url(#rustGear)" stroke="#431407" stroke-width="6" stroke-linejoin="round"/>
+  <circle cx="256" cy="256" r="184" fill="url(#bgCore)" stroke="url(#rustInner)" stroke-width="12"/>
+  <circle cx="256" cy="256" r="162" fill="none" stroke="#ea580c" stroke-width="2.5" stroke-dasharray="10 8" opacity="0.45"/>
+  <circle cx="256.00" cy="108.00" r="13" fill="#0f172a" stroke="#ea580c" stroke-width="3" opacity="0.85"/><circle cx="396.76" cy="210.27" r="13" fill="#0f172a" stroke="#ea580c" stroke-width="3" opacity="0.85"/><circle cx="342.99" cy="375.73" r="13" fill="#0f172a" stroke="#ea580c" stroke-width="3" opacity="0.85"/><circle cx="169.01" cy="375.73" r="13" fill="#0f172a" stroke="#ea580c" stroke-width="3" opacity="0.85"/><circle cx="115.24" cy="210.27" r="13" fill="#0f172a" stroke="#ea580c" stroke-width="3" opacity="0.85"/>
 
-  <!-- Paper -->
-  <rect x="30" y="32" width="68" height="74" rx="6" fill="#f8fafc" stroke="#334155" stroke-width="2"/>
+  <!-- 前景: クリップボード本体 -->
+  <g >
+    <!-- ボード影 (librsvg完全互換ベクター影) -->
+    <rect x="142" y="116" width="236" height="298" rx="28" fill="#020617" opacity="0.55"/>
+    <!-- ボード台紙 -->
+    <rect x="138" y="106" width="236" height="298" rx="28" fill="url(#boardGrad)" stroke="#082f49" stroke-width="8"/>
+    <!-- 内側ハイライト縁 -->
+    <rect x="146" y="114" width="220" height="282" rx="22" fill="none" stroke="#7dd3fc" stroke-width="2" opacity="0.4"/>
 
-  <!-- Paper Lines -->
-  <rect x="40" y="48" width="48" height="4" rx="2" fill="#94a3b8"/>
-  <rect x="40" y="60" width="40" height="4" rx="2" fill="#94a3b8"/>
-  <rect x="40" y="72" width="48" height="4" rx="2" fill="#94a3b8"/>
-  <rect x="40" y="84" width="32" height="4" rx="2" fill="#38bdf8"/>
+    <!-- 用紙 -->
+    <rect x="164" y="142" width="184" height="238" rx="14" fill="#f8fafc" stroke="#1e293b" stroke-width="5"/>
 
-  <!-- Metal Clip Top -->
-  <rect x="44" y="10" width="40" height="22" rx="5" fill="url(#clipGrad)" stroke="#0f172a" stroke-width="3" filter="url(#shadow)"/>
-  <!-- Clip Hole / Hook -->
-  <rect x="54" y="15" width="20" height="8" rx="4" fill="#0369a1" stroke="#0f172a" stroke-width="2"/>
+    <!-- 用紙のテキストライン -->
+    <rect x="190" y="186" width="132" height="14" rx="7" fill="#64748b"/>
+    <rect x="190" y="218" width="112" height="14" rx="7" fill="#94a3b8"/>
+    <rect x="190" y="250" width="132" height="14" rx="7" fill="#94a3b8"/>
+    <rect x="190" y="282" width="96" height="14" rx="7" fill="#0284c7"/>
+    <!-- 選択・コピー強調ドット -->
+    <circle cx="198" cy="326" r="9" fill="#f97316"/>
+    <rect x="218" y="319" width="82" height="14" rx="7" fill="#fb923c"/>
+
+    <!-- 上部メタリッククリップ金具 -->
+    <rect x="196" y="80" width="120" height="52" rx="14" fill="url(#clipMetal)" stroke="#0f172a" stroke-width="7"/>
+    <rect x="226" y="96" width="60" height="18" rx="9" fill="#0f172a"/>
+  </g>
 </svg>
