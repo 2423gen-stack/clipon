@@ -117,6 +117,10 @@ clipon --help       Print CLI help
 
 ### Changelog
 
+#### v1.3.1 — USB Keyboard Hotplug Auto-Detection & udev `70-` Rule Order Fix
+- **Automatic USB Keyboard Hotplug Detection (`src/keyhook.rs`)**: `run_evdev_loop` now checks for newly attached `/dev/input/event<N>` devices every 3 seconds and automatically re-collects keyboard devices without restarting ClipOn.
+- **Fixed udev Rule Ordering (`99-` → `70-clipon-input.rules`)**: Renamed the generated udev rule from `99-clipon-input.rules` to `70-clipon-input.rules` so `TAG+="uaccess"` is evaluated *before* systemd's `/lib/udev/rules.d/73-seat-late.rules`, ensuring hotplugged USB keyboards immediately receive user read ACLs.
+
 #### v1.3.0 — Popup Keyboard Shortcuts (`F4` / `Space` / `Esc`) & Missing-Glyph Cleanup
 - **Fixed Missing-Glyph Tofu (`□`) Characters Across the UI**:
   - Removed Unicode variation selector `U+FE0F` from `🖼 [Image ...]` (`src/history.rs`) and settings labels (`🗑`, `⚠`), replaced `↵` line-break markers with ` / `, and replaced the missing `✕` glyph on the Close button with **`Esc Close`** (`Esc 閉じる`).
@@ -253,6 +257,10 @@ language = "ja"     # UI表示言語: "ja" (日本語) | "en" (English)
 ---
 
 ### 更新履歴 (Changelog)
+
+#### v1.3.1 — USB キーボード後挿し（ホットプラグ）自動追従 ＆ udev ルール順序修正
+- **稼働中のキーボード追加接続（ホットプラグ）自動検出 (`src/keyhook.rs`)**: `evdev` 監視ループ内で 3 秒ごとに `/dev/input/event<数字>` の追加を軽量確認し、新しく接続された USB キーボードを ClipOn 再起動なしで自動的に監視対象へ取り込むよう改善しました。
+- **udev ルールの評価順序バグ修正 (`99-` → `70-clipon-input.rules`)**: `TAG+="uaccess"` が systemd の `73-seat-late.rules` より先に評価されるようルールファイル番号を `70-` 番台へ変更（既存の `99-clipon-input.rules` も自動削除）。後挿しした USB メカニカルキーボード等へ即座に読み取り ACL が付与されるようにしました。
 
 #### v1.3.0 — 文字化け（豆腐 `□`）一掃 ＆ ポップアップ内ショートカット（`F4` / `Space` / `Esc`）対応
 - **UI 内の文字化け（豆腐 `□`）を完全解消**:

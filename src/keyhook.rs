@@ -234,6 +234,8 @@ impl KeyHookHandle {
 
             while !worker_stop.load(Ordering::Acquire) {
                 worker_reload.store(false, Ordering::Release);
+                // デバイス収集前にスナップショットを取ることで、収集直後の後挿しデバイス取りこぼしを防ぐ。
+                let seen_paths = list_evdev_event_paths();
                 let devices = collect_keyboard_devices();
                 let next_backend = if devices.is_empty() {
                     KeyHookBackend::X11Fallback
@@ -254,6 +256,7 @@ impl KeyHookHandle {
                     KeyHookBackend::Evdev { .. } => {
                         run_evdev_loop(
                             devices,
+                            seen_paths,
                             &worker_shared,
                             &worker_stop,
                             &worker_reload,
@@ -345,8 +348,8 @@ fn is_ignored_virtual_device(name: Option<&str>) -> bool {
     name == Some(VIRTUAL_KEYBOARD_NAME)
 }
 
-/// `/dev/input/event*` から読み取り可能なキーボードデバイスを収集する。
-fn collect_keyboard_devices() -> Vec<Device> {
+/// `/dev/input/event<数字>` 命名形式の実ファイルパス一覧をソート済みで返す。
+fn list_evdev_event_paths() -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir("/dev/input") else {
         return Vec::new();
     };
@@ -357,10 +360,24 @@ fn collect_keyboard_devices() -> Vec<Device> {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("event"))
+                .is_some_and(|name| {
+                    name.strip_prefix("event")
+                        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                })
         })
         .collect();
     paths.sort();
+    paths
+}
+
+/// ホットプラグ検出用: 現在のパス一覧に前回未確認の新規 `event*` デバイスが含まれるか判定する。
+fn has_new_evdev_path(seen: &[PathBuf], current: &[PathBuf]) -> bool {
+    current.iter().any(|path| !seen.contains(path))
+}
+
+/// `/dev/input/event*` から読み取り可能なキーボードデバイスを収集する。
+fn collect_keyboard_devices() -> Vec<Device> {
+    let paths = list_evdev_event_paths();
 
     let mut devices = Vec::new();
     for path in paths {
@@ -405,6 +422,7 @@ fn dispatch_key_event(
 /// evdev バックエンドのノンブロッキングポーリングループを実行する。
 fn run_evdev_loop(
     mut devices: Vec<Device>,
+    seen_paths: Vec<PathBuf>,
     shared: &Arc<Mutex<HookSharedState>>,
     stop_flag: &AtomicBool,
     reload_flag: &AtomicBool,
@@ -419,6 +437,11 @@ fn run_evdev_loop(
         if last_map_refresh.elapsed() >= MOD_MAP_REFRESH_INTERVAL {
             if let Some(fresh) = crate::paste::ActiveModifierMap::query_x11() {
                 mod_map = Some(fresh);
+            }
+            // USB キーボードの後挿し（ホットプラグ）を検出したら即座に再収集ループへ戻る。
+            let current_paths = list_evdev_event_paths();
+            if has_new_evdev_path(&seen_paths, &current_paths) {
+                break;
             }
             last_map_refresh = Instant::now();
         }
@@ -670,5 +693,28 @@ mod tests {
         assert!(is_ignored_virtual_device(Some("clipon-virtual-keyboard")));
         assert!(!is_ignored_virtual_device(Some("AT Translated Set 2 keyboard")));
         assert!(!is_ignored_virtual_device(None));
+    }
+
+    #[test]
+    fn hotplug_detection_triggers_only_when_new_event_path_appears() {
+        let seen = vec![
+            PathBuf::from("/dev/input/event6"),
+            PathBuf::from("/dev/input/event12"),
+        ];
+        // 同一構成や切断（減少）だけでは不要な再収集を発火しない
+        assert!(!has_new_evdev_path(&seen, &seen));
+        assert!(!has_new_evdev_path(
+            &seen,
+            &[PathBuf::from("/dev/input/event12")]
+        ));
+        // 新規 USB キーボード追加（event25）で確実に検出する
+        assert!(has_new_evdev_path(
+            &seen,
+            &[
+                PathBuf::from("/dev/input/event6"),
+                PathBuf::from("/dev/input/event12"),
+                PathBuf::from("/dev/input/event25"),
+            ]
+        ));
     }
 }

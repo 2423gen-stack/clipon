@@ -2043,7 +2043,8 @@ impl ClipOnApp {
                         draft.error_message = None;
                         let notify_ctx = ctx.clone();
                         std::thread::spawn(move || {
-                            let cmd = "printf '%s\\n' 'KERNEL==\"event*\", SUBSYSTEM==\"input\", ENV{ID_INPUT_KEYBOARD}==\"1\", TAG+=\"uaccess\"' > /etc/udev/rules.d/99-clipon-input.rules && udevadm control --reload-rules && udevadm trigger --subsystem-match=input";
+                            // systemd の 73-seat-late.rules より先に評価されるよう 70- 番台で配置する。
+                            let cmd = "rm -f /etc/udev/rules.d/99-clipon-input.rules && printf '%s\\n' 'KERNEL==\"event*\", SUBSYSTEM==\"input\", ENV{ID_INPUT_KEYBOARD}==\"1\", TAG+=\"uaccess\"' > /etc/udev/rules.d/70-clipon-input.rules && udevadm control --reload-rules && udevadm trigger --subsystem-match=input";
                             let result = Command::new("pkexec")
                                 .args(["sh", "-c", cmd])
                                 .output()
