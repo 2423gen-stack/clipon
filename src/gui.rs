@@ -13,10 +13,11 @@ use image::ImageFormat;
 use crate::clipboard::{ClipboardHandle, OutgoingPayload};
 use crate::config::{
     autostart_desktop_path, is_autostart_enabled_at, set_autostart_at, AppConfig, FileMode,
-    ImageMode, UiLanguage,
+    ImageMode, UiLanguage, DEFAULT_PINNED1_NAME, DEFAULT_PINNED2_NAME,
 };
 use crate::history::{
-    index_for_shortcut_char, shortcut_char_for_index, ClipContent, ClipItem, HistoryStore,
+    index_for_shortcut_char, shortcut_char_for_index, truncate_chars, ClipContent, ClipItem,
+    HistoryStore, PinnedGroup,
 };
 use crate::keyhook::{KeyHookBackend, KeyHookHandle};
 use crate::paste::parse_paste_shortcut;
@@ -32,7 +33,9 @@ pub fn tr(lang: UiLanguage, ja: &'static str, en: &'static str) -> &'static str 
 }
 
 /// ポップアップウィンドウの固定幅（論理ピクセル）。
-const POPUP_WIDTH: f32 = 420.0;
+const POPUP_WIDTH: f32 = 448.0;
+/// タブヘッダーに表示する定型句グループ名の最大文字数（超過分は `…` 省略しホバーで全文表示）。
+const TAB_GROUP_NAME_MAX_CHARS: usize = 6;
 /// ポップアップウィンドウの最小高さ（論理ピクセル）。
 const POPUP_MIN_HEIGHT: f32 = 136.0;
 /// ポップアップウィンドウの最大高さ（論理ピクセル）。
@@ -83,21 +86,35 @@ pub enum UiMode {
     Settings,
 }
 
-/// ポップアップ画面のアクティブタブ（`←` で普通履歴、`→` で定型句）。
+/// ポップアップ画面のアクティブタブ（`←` / `→` で普通履歴 ⇔ 定型句1 ⇔ 定型句2 を切り替え）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PopupTab {
     /// 通常のクリップボード履歴タブ。
     #[default]
     History,
-    /// 📌 ピン留めされた定型句タブ。
-    Pinned,
+    /// 📌 定型句グループ1タブ。
+    Pinned1,
+    /// 📌 定型句グループ2タブ。
+    Pinned2,
+}
+
+/// ポップアップ上部タブバー用の定型句タブ表示ラベルを生成する（長尺グループ名は安全に省略）。
+fn format_pinned_tab_label(group_name: &str, count: usize, trailing_arrow: bool) -> String {
+    let short_name = truncate_chars(group_name, TAB_GROUP_NAME_MAX_CHARS);
+    if trailing_arrow {
+        format!("📌 {short_name} ({count}) →")
+    } else {
+        format!("📌 {short_name} ({count})")
+    }
 }
 
 /// `←` / `→` キー入力に応じて切り替え後の `PopupTab` を返す。
 pub fn switch_popup_tab_on_arrow(current: PopupTab, key: egui::Key) -> Option<PopupTab> {
-    match key {
-        egui::Key::ArrowLeft if current != PopupTab::History => Some(PopupTab::History),
-        egui::Key::ArrowRight if current != PopupTab::Pinned => Some(PopupTab::Pinned),
+    match (current, key) {
+        (PopupTab::History, egui::Key::ArrowRight) => Some(PopupTab::Pinned1),
+        (PopupTab::Pinned1, egui::Key::ArrowRight) => Some(PopupTab::Pinned2),
+        (PopupTab::Pinned2, egui::Key::ArrowLeft) => Some(PopupTab::Pinned1),
+        (PopupTab::Pinned1, egui::Key::ArrowLeft) => Some(PopupTab::History),
         _ => None,
     }
 }
@@ -188,8 +205,13 @@ pub enum PopupKeyAction {
     SwitchTab(PopupTab),
     /// 設定画面を開く（既定: `F4`）。
     OpenSettings,
-    /// 選択中インデックスのアイテムを定型句固定／解除する（既定: `Space`）。
-    TogglePinSelected(usize),
+    /// 選択中インデックスのアイテムを指定グループへ定型句固定／移動または解除する（既定: `Space` = Group1, `Shift+Space` = Group2）。
+    TogglePinSelected {
+        /// アクティブタブ内の対象行インデックス。
+        index: usize,
+        /// 対象の定型句グループ。
+        group: PinnedGroup,
+    },
     /// 選択行を上下に移動する (`↑` / `↓`)。
     MoveSelection(isize),
     /// 指定インデックスのアイテムを確定して貼り付ける (`Enter` / `1-9, a-z`)。
@@ -217,9 +239,20 @@ pub fn resolve_popup_key_action(
     if !repeat && modifiers.is_none() && key == settings_key {
         return Some(PopupKeyAction::OpenSettings);
     }
-    if !repeat && modifiers.is_none() && key == pin_key {
-        return (item_count > 0)
-            .then(|| PopupKeyAction::TogglePinSelected(selected_index.min(item_count - 1)));
+    if !repeat && key == pin_key {
+        let target_group = if modifiers.is_none() {
+            Some(PinnedGroup::Group1)
+        } else if modifiers == egui::Modifiers::SHIFT {
+            Some(PinnedGroup::Group2)
+        } else {
+            None
+        };
+        if let Some(group) = target_group {
+            return (item_count > 0).then(|| PopupKeyAction::TogglePinSelected {
+                index: selected_index.min(item_count - 1),
+                group,
+            });
+        }
     }
     match key {
         egui::Key::ArrowDown => Some(PopupKeyAction::MoveSelection(1)),
@@ -693,7 +726,8 @@ struct ClipOnApp {
     allow_exit: bool,
     cached_items: Vec<ClipItem>,
     cached_pinned_items: Vec<ClipItem>,
-    pinned_hashes: HashSet<u64>,
+    cached_pinned_group2_items: Vec<ClipItem>,
+    pinned_groups: HashMap<u64, PinnedGroup>,
     selected_index: usize,
     scroll_to_selection: bool,
     opened_at: Option<Instant>,
@@ -720,7 +754,8 @@ impl ClipOnApp {
             allow_exit: false,
             cached_items: Vec::new(),
             cached_pinned_items: Vec::new(),
-            pinned_hashes: HashSet::new(),
+            cached_pinned_group2_items: Vec::new(),
+            pinned_groups: HashMap::new(),
             selected_index: 0,
             scroll_to_selection: false,
             opened_at: None,
@@ -736,8 +771,16 @@ impl ClipOnApp {
     fn active_tab_items(&self) -> &[ClipItem] {
         match self.popup_tab {
             PopupTab::History => &self.cached_items,
-            PopupTab::Pinned => &self.cached_pinned_items,
+            PopupTab::Pinned1 => &self.cached_pinned_items,
+            PopupTab::Pinned2 => &self.cached_pinned_group2_items,
         }
+    }
+
+    /// 全タブ（履歴・定型句1・定型句2）のうち最大の推奨ポップアップ高さを返す。
+    fn max_popup_height(&self) -> f32 {
+        compute_popup_height(&self.cached_items)
+            .max(compute_popup_height(&self.cached_pinned_items))
+            .max(compute_popup_height(&self.cached_pinned_group2_items))
     }
 
     /// ポップアップのアクティブタブを切り替え、選択インデックスを先頭へリセットしてウィンドウ高さを調整する。
@@ -748,18 +791,31 @@ impl ClipOnApp {
         self.popup_tab = new_tab;
         self.selected_index = 0;
         self.scroll_to_selection = true;
-        let win_height =
-            compute_popup_height(&self.cached_items).max(compute_popup_height(&self.cached_pinned_items));
+        let win_height = self.max_popup_height();
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
             POPUP_WIDTH,
             win_height,
         )));
     }
 
-    /// 指定アイテムのピン留め（定型句登録／解除）をトグルし、`pinned.toml` へ即時保存する。
+    /// 指定アイテムのピン留め（マウスクリック用：いずれかに固定中なら解除、未固定ならグループ1へ固定）をトグルし保存する。
     fn toggle_item_pin(&mut self, item: &ClipItem) {
         if let Ok(mut guard) = self.shared.history.lock() {
             guard.toggle_pin(item.content.clone());
+            if let Err(err) =
+                guard.save_pinned_to_path(&self.shared.pinned_path, &self.shared.cache_dir)
+            {
+                eprintln!("ClipOn 警告: 定型句の保存に失敗しました: {err}");
+            }
+            let _ = guard.gc_orphan_cached_images(&self.shared.cache_dir);
+        }
+        self.refresh_history_snapshot();
+    }
+
+    /// 指定アイテムを指定定型句グループへ登録／移動（既に同一グループなら解除）し、`pinned.toml` へ即時保存する。
+    fn toggle_item_pin_in_group(&mut self, item: &ClipItem, group: PinnedGroup) {
+        if let Ok(mut guard) = self.shared.history.lock() {
+            guard.toggle_pin_in_group(item.content.clone(), group);
             if let Err(err) =
                 guard.save_pinned_to_path(&self.shared.pinned_path, &self.shared.cache_dir)
             {
@@ -775,8 +831,18 @@ impl ClipOnApp {
         if let Ok(guard) = self.shared.history.lock() {
             self.cached_items = guard.items().to_vec();
             self.cached_pinned_items = guard.pinned_items().to_vec();
+            self.cached_pinned_group2_items = guard.pinned_group2_items().to_vec();
         }
-        self.pinned_hashes = self.cached_pinned_items.iter().map(|i| i.hash).collect();
+        let mut groups = HashMap::with_capacity(
+            self.cached_pinned_items.len() + self.cached_pinned_group2_items.len(),
+        );
+        for item in &self.cached_pinned_items {
+            groups.insert(item.hash, PinnedGroup::Group1);
+        }
+        for item in &self.cached_pinned_group2_items {
+            groups.insert(item.hash, PinnedGroup::Group2);
+        }
+        self.pinned_groups = groups;
 
         let active_len = self.active_tab_items().len();
         if active_len == 0 {
@@ -789,6 +855,7 @@ impl ClipOnApp {
             .cached_items
             .iter()
             .chain(self.cached_pinned_items.iter())
+            .chain(self.cached_pinned_group2_items.iter())
             .map(|item| item.hash)
             .collect();
         self.thumbnails.retain(|hash, _| live_hashes.contains(hash));
@@ -865,8 +932,7 @@ impl ClipOnApp {
         self.mode = UiMode::Popup;
         self.opened_at = Some(Instant::now());
 
-        let win_height =
-            compute_popup_height(&self.cached_items).max(compute_popup_height(&self.cached_pinned_items));
+        let win_height = self.max_popup_height();
         let win_size = (POPUP_WIDTH, win_height);
 
         let ppp = ctx.pixels_per_point().max(0.5);
@@ -1027,7 +1093,7 @@ impl ClipOnApp {
     fn handle_popup_input(&mut self, ctx: &egui::Context) -> Option<usize> {
         let mut close_requested = false;
         let mut open_settings_requested = false;
-        let mut toggle_pin_index: Option<usize> = None;
+        let mut toggle_pin_target: Option<(usize, PinnedGroup)> = None;
         let mut confirmed_index: Option<usize> = None;
         let mut switched_tab: Option<PopupTab> = None;
         let mut consumed_keys: Vec<(egui::Modifiers, egui::Key)> = Vec::new();
@@ -1078,8 +1144,8 @@ impl ClipOnApp {
                                 open_settings_requested = true;
                                 return;
                             }
-                            PopupKeyAction::TogglePinSelected(idx) => {
-                                toggle_pin_index = Some(idx);
+                            PopupKeyAction::TogglePinSelected { index, group } => {
+                                toggle_pin_target = Some((index, group));
                                 return;
                             }
                             PopupKeyAction::MoveSelection(delta) => {
@@ -1123,9 +1189,9 @@ impl ClipOnApp {
             self.switch_popup_tab(ctx, tab);
             return None;
         }
-        if let Some(idx) = toggle_pin_index {
+        if let Some((idx, group)) = toggle_pin_target {
             if let Some(item) = self.active_tab_items().get(idx).cloned() {
-                self.toggle_item_pin(&item);
+                self.toggle_item_pin_in_group(&item, group);
             }
             return None;
         }
@@ -1200,7 +1266,7 @@ impl ClipOnApp {
             return;
         }
 
-        let (lang, settings_key_label, pin_key_label) = self
+        let (lang, settings_key_label, pin_key_label, pinned1_name, pinned2_name) = self
             .shared
             .config
             .lock()
@@ -1209,11 +1275,22 @@ impl ClipOnApp {
                     cfg.ui.language,
                     cfg.popup.settings_key.clone(),
                     cfg.popup.pin_key.clone(),
+                    cfg.popup.pinned1_name.clone(),
+                    cfg.popup.pinned2_name.clone(),
                 )
             })
-            .unwrap_or_else(|_| (UiLanguage::Ja, "F4".to_string(), "Space".to_string()));
+            .unwrap_or_else(|_| {
+                (
+                    UiLanguage::Ja,
+                    "F4".to_string(),
+                    "Space".to_string(),
+                    DEFAULT_PINNED1_NAME.to_string(),
+                    DEFAULT_PINNED2_NAME.to_string(),
+                )
+            });
+        let shift_held = ctx.input(|i| i.modifiers.shift);
         let mut clicked_index: Option<usize> = None;
-        let mut pin_toggled_item: Option<ClipItem> = None;
+        let mut pin_toggled_item: Option<(ClipItem, Option<PinnedGroup>)> = None;
         let mut requested_tab: Option<PopupTab> = None;
         let mut open_settings_clicked = false;
         let mut close_clicked = false;
@@ -1221,8 +1298,9 @@ impl ClipOnApp {
         let current_tab = self.popup_tab;
         let items = self.active_tab_items().to_vec();
         let history_count = self.cached_items.len();
-        let pinned_count = self.cached_pinned_items.len();
-        let pinned_hashes = self.pinned_hashes.clone();
+        let pinned1_count = self.cached_pinned_items.len();
+        let pinned2_count = self.cached_pinned_group2_items.len();
+        let pinned_groups = self.pinned_groups.clone();
         let selected_index = self.selected_index;
         let scroll_to_selection = self.scroll_to_selection;
         self.scroll_to_selection = false;
@@ -1237,7 +1315,7 @@ impl ClipOnApp {
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ctx, |ui| {
-                // 上部タブバー（← 履歴 / → 📌 定型句）
+                // 上部タブバー（← 履歴 / 📌 定型句1 / 📌 定型句2 →）
                 ui.horizontal(|ui| {
                     let hist_label = match lang {
                         UiLanguage::Ja => format!("← 📋 履歴 ({history_count})"),
@@ -1250,15 +1328,22 @@ impl ClipOnApp {
                         requested_tab = Some(PopupTab::History);
                     }
 
-                    let pin_label = match lang {
-                        UiLanguage::Ja => format!("📌 定型句 ({pinned_count}) →"),
-                        UiLanguage::En => format!("📌 Pinned ({pinned_count}) →"),
-                    };
+                    let pin1_label = format_pinned_tab_label(&pinned1_name, pinned1_count, false);
                     if ui
-                        .selectable_label(current_tab == PopupTab::Pinned, pin_label)
+                        .selectable_label(current_tab == PopupTab::Pinned1, pin1_label)
+                        .on_hover_text(format!("📌 {pinned1_name} ({pinned1_count})"))
                         .clicked()
                     {
-                        requested_tab = Some(PopupTab::Pinned);
+                        requested_tab = Some(PopupTab::Pinned1);
+                    }
+
+                    let pin2_label = format_pinned_tab_label(&pinned2_name, pinned2_count, true);
+                    if ui
+                        .selectable_label(current_tab == PopupTab::Pinned2, pin2_label)
+                        .on_hover_text(format!("📌 {pinned2_name} ({pinned2_count})"))
+                        .clicked()
+                    {
+                        requested_tab = Some(PopupTab::Pinned2);
                     }
                 });
                 ui.separator();
@@ -1271,12 +1356,24 @@ impl ClipOnApp {
                                 lang,
                                 "クリップボード履歴はまだありません",
                                 "No clipboard history yet",
-                            ),
-                            PopupTab::Pinned => tr(
-                                lang,
-                                "📌 定型句はまだありません（履歴の📌で固定）",
-                                "No pinned items yet (click 📌 in History to pin)",
-                            ),
+                            )
+                            .to_string(),
+                            PopupTab::Pinned1 => match lang {
+                                UiLanguage::Ja => {
+                                    format!("📌 {pinned1_name} はまだありません（{pin_key_label} で固定）")
+                                }
+                                UiLanguage::En => {
+                                    format!("No items in {pinned1_name} yet (press {pin_key_label} to pin)")
+                                }
+                            },
+                            PopupTab::Pinned2 => match lang {
+                                UiLanguage::Ja => format!(
+                                    "📌 {pinned2_name} はまだありません（Shift+{pin_key_label} で固定）"
+                                ),
+                                UiLanguage::En => format!(
+                                    "No items in {pinned2_name} yet (press Shift+{pin_key_label} to pin)"
+                                ),
+                            },
                         };
                         ui.label(
                             egui::RichText::new(empty_msg).color(ui.visuals().weak_text_color()),
@@ -1292,7 +1389,7 @@ impl ClipOnApp {
                         .show(ui, |ui| {
                             for (idx, item) in items.iter().enumerate() {
                                 let is_selected = idx == selected_index;
-                                let is_pinned = pinned_hashes.contains(&item.hash);
+                                let pin_group = pinned_groups.get(&item.hash).copied();
                                 let badge = shortcut_char_for_index(idx)
                                     .map(|c| format!("[{c}]"))
                                     .unwrap_or_else(|| " · ".to_string());
@@ -1309,8 +1406,8 @@ impl ClipOnApp {
                                     let row_ui = &mut prepared.content_ui;
                                     row_ui.set_min_width(row_ui.available_width());
                                     row_ui.horizontal(|ui| {
-                                        let (pin_fg, pin_bg, pin_stroke) = if is_pinned {
-                                            (
+                                        let (pin_fg, pin_bg, pin_stroke) = match pin_group {
+                                            Some(PinnedGroup::Group1) => (
                                                 egui::Color32::from_rgb(250, 204, 21),
                                                 egui::Color32::from_rgba_unmultiplied(
                                                     250, 204, 21, 36,
@@ -1319,9 +1416,18 @@ impl ClipOnApp {
                                                     1.0,
                                                     egui::Color32::from_rgb(250, 204, 21),
                                                 ),
-                                            )
-                                        } else {
-                                            (
+                                            ),
+                                            Some(PinnedGroup::Group2) => (
+                                                egui::Color32::from_rgb(56, 189, 248),
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    56, 189, 248, 36,
+                                                ),
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    egui::Color32::from_rgb(56, 189, 248),
+                                                ),
+                                            ),
+                                            None => (
                                                 egui::Color32::from_rgb(203, 213, 225),
                                                 egui::Color32::from_rgba_unmultiplied(
                                                     148, 163, 184, 24,
@@ -1332,16 +1438,27 @@ impl ClipOnApp {
                                                         148, 163, 184, 90,
                                                     ),
                                                 ),
-                                            )
+                                            ),
                                         };
-                                        let pin_tooltip = if is_pinned {
-                                            tr(lang, "定型句の固定を解除", "Unpin from templates")
-                                        } else {
-                                            tr(
-                                                lang,
-                                                "定型句として固定 (→キーで表示)",
-                                                "Pin as template (view with →)",
-                                            )
+                                        let pin_tooltip = match (lang, pin_group) {
+                                            (UiLanguage::Ja, Some(PinnedGroup::Group1)) => format!(
+                                                "{pinned1_name} に固定中（クリック/{pin_key_label}:解除 / Shift+クリック・Shift+{pin_key_label}:{pinned2_name}へ移動）"
+                                            ),
+                                            (UiLanguage::En, Some(PinnedGroup::Group1)) => format!(
+                                                "Pinned to {pinned1_name} (click/{pin_key_label}: unpin / Shift-click or Shift+{pin_key_label}: move to {pinned2_name})"
+                                            ),
+                                            (UiLanguage::Ja, Some(PinnedGroup::Group2)) => format!(
+                                                "{pinned2_name} に固定中（クリック/Shift+{pin_key_label}:解除 / {pin_key_label}:{pinned1_name}へ移動）"
+                                            ),
+                                            (UiLanguage::En, Some(PinnedGroup::Group2)) => format!(
+                                                "Pinned to {pinned2_name} (click/Shift+{pin_key_label}: unpin / {pin_key_label}: move to {pinned1_name})"
+                                            ),
+                                            (UiLanguage::Ja, None) => format!(
+                                                "クリック/{pin_key_label}: {pinned1_name}へ固定 / Shift+クリック・Shift+{pin_key_label}: {pinned2_name}へ固定"
+                                            ),
+                                            (UiLanguage::En, None) => format!(
+                                                "Click/{pin_key_label}: pin to {pinned1_name} / Shift-click or Shift+{pin_key_label}: pin to {pinned2_name}"
+                                            ),
                                         };
                                         let pin_btn = ui
                                             .add(
@@ -1450,7 +1567,8 @@ impl ClipOnApp {
                                     row_space_resp.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 if row_pin_clicked {
-                                    pin_toggled_item = Some(item.clone());
+                                    let target_group = shift_held.then_some(PinnedGroup::Group2);
+                                    pin_toggled_item = Some((item.clone(), target_group));
                                 } else if row_item_clicked {
                                     clicked_index = Some(idx);
                                 }
@@ -1461,8 +1579,12 @@ impl ClipOnApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     let hint_text = match lang {
-                        UiLanguage::Ja => format!("←→:タブ / {pin_key_label}:固定 / ↑↓+Enter"),
-                        UiLanguage::En => format!("←→:Tab / {pin_key_label}:Pin / ↑↓+Enter"),
+                        UiLanguage::Ja => {
+                            format!("←→:タブ / {pin_key_label}:1 Shift+{pin_key_label}:2")
+                        }
+                        UiLanguage::En => {
+                            format!("←→:Tab / {pin_key_label}:1 Shift+{pin_key_label}:2")
+                        }
                     };
                     let hint_resp = ui.add(
                         egui::Label::new(
@@ -1499,8 +1621,12 @@ impl ClipOnApp {
 
         if let Some(tab) = requested_tab {
             self.switch_popup_tab(ctx, tab);
-        } else if let Some(item) = pin_toggled_item {
-            self.toggle_item_pin(&item);
+        } else if let Some((item, target_group)) = pin_toggled_item {
+            if let Some(group) = target_group {
+                self.toggle_item_pin_in_group(&item, group);
+            } else {
+                self.toggle_item_pin(&item);
+            }
         } else if close_clicked {
             self.hide_window(ctx);
         } else if open_settings_clicked {
@@ -1879,7 +2005,11 @@ impl ClipOnApp {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label(tr(lang, "定型句固定 (📌) キー:", "Pin Toggle (📌) Key:"));
+                            ui.label(tr(
+                                lang,
+                                "定型句固定 (📌) キー (Shift併用で2へ):",
+                                "Pin Toggle (📌) Key (+Shift for 2):",
+                            ));
                             ui.add(
                                 egui::TextEdit::singleline(&mut draft.config.popup.pin_key)
                                     .desired_width(80.0),
@@ -1889,6 +2019,19 @@ impl ClipOnApp {
                                     draft.config.popup.pin_key = preset.to_string();
                                 }
                             }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(tr(lang, "定型句グループ名:", "Pinned Group Names:"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.config.popup.pinned1_name)
+                                    .desired_width(110.0)
+                                    .hint_text(DEFAULT_PINNED1_NAME),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.config.popup.pinned2_name)
+                                    .desired_width(110.0)
+                                    .hint_text(DEFAULT_PINNED2_NAME),
+                            );
                         });
 
                         ui.add_space(2.0);
@@ -2298,24 +2441,31 @@ mod tests {
 
     #[test]
     fn switch_popup_tab_on_arrow_switches_between_history_and_pinned() {
-        // 普通履歴タブで → キーを押すと定型句タブへ遷移
+        // 普通履歴タブ → 定型句1 → 定型句2 の順送り遷移
         assert_eq!(
             switch_popup_tab_on_arrow(PopupTab::History, egui::Key::ArrowRight),
-            Some(PopupTab::Pinned)
+            Some(PopupTab::Pinned1)
         );
-        // 普通履歴タブで ← キーを押しても変化なし
         assert_eq!(
-            switch_popup_tab_on_arrow(PopupTab::History, egui::Key::ArrowLeft),
+            switch_popup_tab_on_arrow(PopupTab::Pinned1, egui::Key::ArrowRight),
+            Some(PopupTab::Pinned2)
+        );
+        assert_eq!(
+            switch_popup_tab_on_arrow(PopupTab::Pinned2, egui::Key::ArrowRight),
             None
         );
-        // 定型句タブで ← キーを押すと普通履歴タブへ遷移
+
+        // 定型句2 → 定型句1 → 普通履歴 の逆送り遷移
         assert_eq!(
-            switch_popup_tab_on_arrow(PopupTab::Pinned, egui::Key::ArrowLeft),
+            switch_popup_tab_on_arrow(PopupTab::Pinned2, egui::Key::ArrowLeft),
+            Some(PopupTab::Pinned1)
+        );
+        assert_eq!(
+            switch_popup_tab_on_arrow(PopupTab::Pinned1, egui::Key::ArrowLeft),
             Some(PopupTab::History)
         );
-        // 定型句タブで → キーや上下キーを押しても変化なし
         assert_eq!(
-            switch_popup_tab_on_arrow(PopupTab::Pinned, egui::Key::ArrowRight),
+            switch_popup_tab_on_arrow(PopupTab::History, egui::Key::ArrowLeft),
             None
         );
         assert_eq!(
@@ -2373,7 +2523,7 @@ mod tests {
             None
         );
 
-        // 既定の Space で現在選択中の行をピン留めトグル
+        // 既定の Space で現在選択中の行を Group1 へピン留めトグル
         assert_eq!(
             resolve_popup_key_action(
                 egui::Key::Space,
@@ -2385,7 +2535,45 @@ mod tests {
                 egui::Key::F4,
                 egui::Key::Space
             ),
-            Some(PopupKeyAction::TogglePinSelected(2))
+            Some(PopupKeyAction::TogglePinSelected {
+                index: 2,
+                group: PinnedGroup::Group1,
+            })
+        );
+        // Shift+Space で現在選択中の行を Group2 へピン留め／移動トグル
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::Space,
+                false,
+                egui::Modifiers::SHIFT,
+                PopupTab::History,
+                2,
+                5,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            Some(PopupKeyAction::TogglePinSelected {
+                index: 2,
+                group: PinnedGroup::Group2,
+            })
+        );
+        // Ctrl+Shift+Space 等の複合修飾キーでは誤発火しない
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::Space,
+                false,
+                egui::Modifiers {
+                    shift: true,
+                    ctrl: true,
+                    ..egui::Modifiers::NONE
+                },
+                PopupTab::History,
+                2,
+                5,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            None
         );
         // 範囲外インデックスでも安全に末尾へクランプされる
         assert_eq!(
@@ -2393,21 +2581,37 @@ mod tests {
                 egui::Key::Space,
                 false,
                 none,
-                PopupTab::Pinned,
+                PopupTab::Pinned1,
                 10,
                 3,
                 egui::Key::F4,
                 egui::Key::Space
             ),
-            Some(PopupKeyAction::TogglePinSelected(2))
+            Some(PopupKeyAction::TogglePinSelected {
+                index: 2,
+                group: PinnedGroup::Group1,
+            })
         );
-        // リストが空なら Space でも安全に None
+        // リストが空なら Space / Shift+Space でも安全に None
         assert_eq!(
             resolve_popup_key_action(
                 egui::Key::Space,
                 false,
                 none,
-                PopupTab::Pinned,
+                PopupTab::Pinned1,
+                0,
+                0,
+                egui::Key::F4,
+                egui::Key::Space
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_popup_key_action(
+                egui::Key::Space,
+                false,
+                egui::Modifiers::SHIFT,
+                PopupTab::Pinned2,
                 0,
                 0,
                 egui::Key::F4,
@@ -2430,5 +2634,16 @@ mod tests {
             ),
             Some(PopupKeyAction::Close)
         );
+    }
+
+    #[test]
+    fn format_pinned_tab_label_truncates_long_names_cleanly() {
+        assert_eq!(format_pinned_tab_label("定型句1", 11, false), "📌 定型句1 (11)");
+        assert_eq!(
+            format_pinned_tab_label("定型句2", 3, true),
+            "📌 定型句2 (3) →"
+        );
+        let long_label = format_pinned_tab_label("とても長いカスタム定型句グループ名", 99, true);
+        assert_eq!(long_label, "📌 とても長い… (99) →");
     }
 }

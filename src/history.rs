@@ -124,11 +124,22 @@ impl ClipItem {
     }
 }
 
+/// ピン留め定型句の所属グループ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinnedGroup {
+    /// 定型句グループ1（既定: `Space`）。
+    Group1,
+    /// 定型句グループ2（既定: `Shift+Space`）。
+    Group2,
+}
+
 /// `pinned.toml` 永続化用のシリアライズ構造体。
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PinnedFileFormat {
     #[serde(default)]
     items: Vec<PinnedRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    items_group2: Vec<PinnedRecord>,
 }
 
 /// `pinned.toml` 内の単一定型句レコード。
@@ -153,6 +164,7 @@ enum PinnedRecord {
 pub struct HistoryStore {
     items: Vec<ClipItem>,
     pinned_items: Vec<ClipItem>,
+    pinned_group2_items: Vec<ClipItem>,
     max_items: usize,
     next_id: u64,
 }
@@ -163,6 +175,7 @@ impl HistoryStore {
         Self {
             items: Vec::with_capacity(max_items.min(64)),
             pinned_items: Vec::new(),
+            pinned_group2_items: Vec::new(),
             max_items,
             next_id: 1,
         }
@@ -196,62 +209,127 @@ impl HistoryStore {
         &self.items
     }
 
-    /// ピン留めされた定型句スライスを返す。
+    /// ピン留めされた定型句グループ1のスライスを返す。
     pub fn pinned_items(&self) -> &[ClipItem] {
         &self.pinned_items
     }
 
-    /// 指定ハッシュのアイテムが既に定型句としてピン留めされているか返す。
-    pub fn is_pinned_hash(&self, hash: u64) -> bool {
-        self.pinned_items.iter().any(|item| item.hash == hash)
+    /// ピン留めされた定型句グループ2のスライスを返す。
+    pub fn pinned_group2_items(&self) -> &[ClipItem] {
+        &self.pinned_group2_items
     }
 
-    /// 指定アイテムを定型句へ追加する（既に同一ハッシュが存在する場合は追加せず `false` を返す）。
-    pub fn pin_content(&mut self, content: ClipContent) -> bool {
+    /// 指定グループの定型句スライスを返す。
+    pub fn pinned_items_in(&self, group: PinnedGroup) -> &[ClipItem] {
+        match group {
+            PinnedGroup::Group1 => &self.pinned_items,
+            PinnedGroup::Group2 => &self.pinned_group2_items,
+        }
+    }
+
+    /// 指定ハッシュのアイテムが属している定型句グループを返す（未固定時は `None`）。
+    pub fn pinned_group_of_hash(&self, hash: u64) -> Option<PinnedGroup> {
+        if self.pinned_items.iter().any(|item| item.hash == hash) {
+            Some(PinnedGroup::Group1)
+        } else if self
+            .pinned_group2_items
+            .iter()
+            .any(|item| item.hash == hash)
+        {
+            Some(PinnedGroup::Group2)
+        } else {
+            None
+        }
+    }
+
+    /// 指定アイテムを指定グループへ登録または移動する。
+    ///
+    /// 既に同一グループに存在する場合は追加せず `false` を返す。
+    /// もう一方のグループに存在していた場合はそこから削除して指定グループへ移動し、二重所属を防止する。
+    pub fn pin_content_to_group(&mut self, content: ClipContent, group: PinnedGroup) -> bool {
         if is_empty_content(&content) {
             return false;
         }
         let hash = ClipItem::content_hash(&content);
-        if self
-            .pinned_items
-            .iter()
-            .any(|item| item.hash == hash && item.content == content)
-        {
+        let (target_list, other_list) = match group {
+            PinnedGroup::Group1 => (&mut self.pinned_items, &mut self.pinned_group2_items),
+            PinnedGroup::Group2 => (&mut self.pinned_group2_items, &mut self.pinned_items),
+        };
+        if target_list.iter().any(|item| item.hash == hash) {
+            // 万一他方にも重複していた場合は除去して不変条件を維持する
+            other_list.retain(|item| item.hash != hash);
             return false;
         }
+        other_list.retain(|item| item.hash != hash);
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        self.pinned_items.push(ClipItem { id, hash, content });
+        target_list.push(ClipItem { id, hash, content });
         true
     }
 
-    /// 指定ハッシュのアイテムを定型句から解除（削除）する。削除された場合は `true` を返す。
-    pub fn unpin_by_hash(&mut self, hash: u64) -> bool {
-        let before = self.pinned_items.len();
-        self.pinned_items.retain(|item| item.hash != hash);
-        self.pinned_items.len() != before
+    /// 指定グループに対するピン留め状態をトグルする。
+    ///
+    /// - 既に `group` に属している場合: 固定解除して `None` を返す。
+    /// - 未固定または他グループに属している場合: `group` へ登録／移動して `Some(group)` を返す。
+    pub fn toggle_pin_in_group(
+        &mut self,
+        content: ClipContent,
+        group: PinnedGroup,
+    ) -> Option<PinnedGroup> {
+        let hash = ClipItem::content_hash(&content);
+        if self.pinned_group_of_hash(hash) == Some(group) {
+            self.unpin_by_hash(hash);
+            None
+        } else if self.pin_content_to_group(content, group) {
+            Some(group)
+        } else {
+            None
+        }
     }
 
-    /// 指定アイテムのピン留め状態をトグルする。ピン留めされた場合は `true`、解除された場合は `false` を返す。
+    /// 指定ハッシュのアイテムがいずれかの定型句グループにピン留めされているか返す。
+    pub fn is_pinned_hash(&self, hash: u64) -> bool {
+        self.pinned_group_of_hash(hash).is_some()
+    }
+
+    /// 指定アイテムを定型句グループ1へ追加する（既に同一グループに存在する場合は追加せず `false` を返す）。
+    pub fn pin_content(&mut self, content: ClipContent) -> bool {
+        self.pin_content_to_group(content, PinnedGroup::Group1)
+    }
+
+    /// 指定ハッシュのアイテムを全定型句グループから解除（削除）する。削除された場合は `true` を返す。
+    pub fn unpin_by_hash(&mut self, hash: u64) -> bool {
+        let before1 = self.pinned_items.len();
+        let before2 = self.pinned_group2_items.len();
+        self.pinned_items.retain(|item| item.hash != hash);
+        self.pinned_group2_items.retain(|item| item.hash != hash);
+        self.pinned_items.len() != before1 || self.pinned_group2_items.len() != before2
+    }
+
+    /// 指定アイテムのピン留め状態をトグルする（いずれかに固定中なら解除して `false`、未固定ならグループ1へ追加して `true`）。
     pub fn toggle_pin(&mut self, content: ClipContent) -> bool {
         let hash = ClipItem::content_hash(&content);
         if self.unpin_by_hash(hash) {
             false
         } else {
-            self.pin_content(content)
+            self.pin_content_to_group(content, PinnedGroup::Group1)
         }
     }
 
-    /// 定型句リストを `pinned.toml`（画像は `cache_dir` 内の PNG）へ原子的に保存する。
+    /// 定型句リスト（グループ1・グループ2）を `pinned.toml`（画像は `cache_dir` 内の PNG）へ原子的に保存する。
     pub fn save_pinned_to_path(&self, path: &Path, cache_dir: &Path) -> Result<(), String> {
-        let records = serialize_items_to_records(&self.pinned_items, cache_dir, false)?;
-        let payload = PinnedFileFormat { items: records };
+        let records1 = serialize_items_to_records(&self.pinned_items, cache_dir, false)?;
+        let records2 = serialize_items_to_records(&self.pinned_group2_items, cache_dir, false)?;
+        let payload = PinnedFileFormat {
+            items: records1,
+            items_group2: records2,
+        };
         let serialized = toml::to_string_pretty(&payload)
             .map_err(|err| format!("定型句データの TOML シリアライズに失敗しました: {err}"))?;
         atomic_write_file_secure(path, serialized.as_bytes(), true)
     }
 
-    /// `pinned.toml`（および画像キャッシュ）から定型句リストを読み込んで復元する。
+    /// `pinned.toml`（および画像キャッシュ）から定型句リスト（グループ1・グループ2）を読み込んで復元する。
     pub fn load_pinned_from_path(&mut self, path: &Path, cache_dir: &Path) -> Result<(), String> {
         let Some(bytes) = read_file_secure_limited(path, MAX_PERSISTED_FILE_BYTES)? else {
             return Ok(());
@@ -271,8 +349,12 @@ impl HistoryStore {
         })?;
 
         self.pinned_items.clear();
+        self.pinned_group2_items.clear();
         for content in deserialize_records_to_contents(parsed.items, cache_dir) {
-            self.pin_content(content);
+            self.pin_content_to_group(content, PinnedGroup::Group1);
+        }
+        for content in deserialize_records_to_contents(parsed.items_group2, cache_dir) {
+            self.pin_content_to_group(content, PinnedGroup::Group2);
         }
         Ok(())
     }
@@ -284,7 +366,10 @@ impl HistoryStore {
     pub fn save_history_to_path(&self, path: &Path, cache_dir: &Path) -> Result<(), String> {
         let limit = self.items.len().min(self.max_items);
         let records = serialize_items_to_records(&self.items[..limit], cache_dir, true)?;
-        let payload = PinnedFileFormat { items: records };
+        let payload = PinnedFileFormat {
+            items: records,
+            items_group2: Vec::new(),
+        };
         let serialized = toml::to_string_pretty(&payload)
             .map_err(|err| format!("通常履歴データの TOML シリアライズに失敗しました: {err}"))?;
         atomic_write_file_secure(path, serialized.as_bytes(), true)
@@ -364,6 +449,7 @@ impl HistoryStore {
             .items
             .iter()
             .chain(self.pinned_items.iter())
+            .chain(self.pinned_group2_items.iter())
             .filter(|item| matches!(item.content, ClipContent::Image { .. }))
             .map(|item| item.hash)
             .collect();
@@ -763,7 +849,7 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 /// UTF-8 文字境界を壊さずに最大 `max_chars` 文字へ切り詰め、超過時は末尾に `…` を付与する。
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -1271,5 +1357,131 @@ mod tests {
         assert!(!real.exists());
         // 冪等性: 存在しないファイルを再削除しても Ok
         HistoryStore::delete_history_file(&real).expect("未存在削除もOk");
+    }
+
+    #[test]
+    fn pinned_two_groups_move_toggle_persist_and_protect_gc() {
+        let dir = TempDir::new().expect("TempDir作成");
+        let pinned_path = dir.path().join("clipon").join("pinned.toml");
+        let cache_dir = dir.path().join("cache");
+
+        let mut store = HistoryStore::new(5);
+        let item_a = ClipContent::Text("定型句A".to_string());
+        let item_b = ClipContent::Text("定型句B".to_string());
+        let img_g2 = ClipContent::Image {
+            png_bytes: b"\x89PNG\r\n\x1a\ngroup2_img".to_vec(),
+            width: 64,
+            height: 64,
+        };
+        let hash_a = ClipItem::content_hash(&item_a);
+        let hash_b = ClipItem::content_hash(&item_b);
+        let hash_img = ClipItem::content_hash(&img_g2);
+
+        // 未固定状態
+        assert_eq!(store.pinned_group_of_hash(hash_a), None);
+
+        // Group1 へトグル登録
+        assert_eq!(
+            store.toggle_pin_in_group(item_a.clone(), PinnedGroup::Group1),
+            Some(PinnedGroup::Group1)
+        );
+        assert_eq!(store.pinned_group_of_hash(hash_a), Some(PinnedGroup::Group1));
+        assert!(store.is_pinned_hash(hash_a));
+        assert_eq!(store.pinned_items_in(PinnedGroup::Group1).len(), 1);
+        assert_eq!(store.pinned_items_in(PinnedGroup::Group2).len(), 0);
+
+        // Group1 のアイテムに対して Group2 でトグルすると、Group1 から削除され Group2 へ移動（二重所属ゼロ）
+        assert_eq!(
+            store.toggle_pin_in_group(item_a.clone(), PinnedGroup::Group2),
+            Some(PinnedGroup::Group2)
+        );
+        assert_eq!(store.pinned_group_of_hash(hash_a), Some(PinnedGroup::Group2));
+        assert_eq!(store.pinned_items_in(PinnedGroup::Group1).len(), 0);
+        assert_eq!(store.pinned_items_in(PinnedGroup::Group2).len(), 1);
+
+        // Group2 のアイテムに対して再度 Group2 でトグルすると解除される
+        assert_eq!(
+            store.toggle_pin_in_group(item_a.clone(), PinnedGroup::Group2),
+            None
+        );
+        assert_eq!(store.pinned_group_of_hash(hash_a), None);
+        assert!(!store.is_pinned_hash(hash_a));
+
+        // Group1 に item_b、Group2 に item_a と img_g2 を登録して保存・復元
+        assert!(store.pin_content_to_group(item_b.clone(), PinnedGroup::Group1));
+        assert!(store.pin_content_to_group(item_a.clone(), PinnedGroup::Group2));
+        assert!(store.pin_content_to_group(img_g2.clone(), PinnedGroup::Group2));
+
+        store
+            .save_pinned_to_path(&pinned_path, &cache_dir)
+            .expect("2グループ保存成功");
+
+        // 孤立画像 GC が Group2 の画像を誤って削除しないこと
+        let orphan_path =
+            ensure_cached_image_path(&cache_dir, 0x1111_2222_3333_4444, b"orphan").expect("作成");
+        let g2_img_path = cache_dir.join(format!("clipon_img_{hash_img:016x}.png"));
+        assert!(g2_img_path.exists());
+        assert_eq!(store.gc_orphan_cached_images(&cache_dir), 1);
+        assert!(g2_img_path.exists(), "定型句2の画像キャッシュは保護されるべき");
+        assert!(!orphan_path.exists());
+
+        let mut loaded = HistoryStore::new(5);
+        loaded
+            .load_pinned_from_path(&pinned_path, &cache_dir)
+            .expect("2グループ読込成功");
+        assert_eq!(loaded.pinned_group_of_hash(hash_b), Some(PinnedGroup::Group1));
+        assert_eq!(loaded.pinned_group_of_hash(hash_a), Some(PinnedGroup::Group2));
+        assert_eq!(loaded.pinned_group_of_hash(hash_img), Some(PinnedGroup::Group2));
+
+        // 既存の旧形式 pinned.toml（items のみ、items_group2 なし）との後方互換確認
+        let legacy_path = dir.path().join("legacy_pinned.toml");
+        std::fs::write(
+            &legacy_path,
+            "[[items]]\nkind = \"text\"\ntext = \"旧定型句\"\n",
+        )
+        .expect("旧形式書き込み");
+        let mut legacy_loaded = HistoryStore::new(5);
+        legacy_loaded
+            .load_pinned_from_path(&legacy_path, &cache_dir)
+            .expect("旧形式読込成功");
+        assert_eq!(legacy_loaded.pinned_items().len(), 1);
+        assert_eq!(legacy_loaded.pinned_group2_items().len(), 0);
+
+        // 通常履歴 history.toml には items_group2 がシリアライズされないこと
+        let history_path = dir.path().join("clipon").join("history.toml");
+        store.push(ClipContent::Text("通常履歴テキスト".to_string()));
+        store
+            .save_history_to_path(&history_path, &cache_dir)
+            .expect("通常履歴保存成功");
+        let raw_history = std::fs::read_to_string(&history_path).expect("history.toml読込");
+        assert!(!raw_history.contains("items_group2"));
+
+        // Group1 が空かつ Group2 のみに要素がある状態でも往復保存できること
+        let mut g2_only = HistoryStore::new(5);
+        assert!(g2_only.pin_content_to_group(item_a.clone(), PinnedGroup::Group2));
+        let g2_only_path = dir.path().join("g2_only.toml");
+        g2_only
+            .save_pinned_to_path(&g2_only_path, &cache_dir)
+            .expect("Group2単独保存成功");
+        let mut g2_only_loaded = HistoryStore::new(5);
+        g2_only_loaded
+            .load_pinned_from_path(&g2_only_path, &cache_dir)
+            .expect("Group2単独読込成功");
+        assert_eq!(g2_only_loaded.pinned_items().len(), 0);
+        assert_eq!(g2_only_loaded.pinned_group2_items().len(), 1);
+
+        // 手動編集等で items と items_group2 の両方に同一アイテムが書かれていた場合も二重所属せず Group2 へ正規化されること
+        let dup_path = dir.path().join("dup_pinned.toml");
+        std::fs::write(
+            &dup_path,
+            "[[items]]\nkind = \"text\"\ntext = \"重複アイテム\"\n\n[[items_group2]]\nkind = \"text\"\ntext = \"重複アイテム\"\n",
+        )
+        .expect("重複TOML書き込み");
+        let mut dup_loaded = HistoryStore::new(5);
+        dup_loaded
+            .load_pinned_from_path(&dup_path, &cache_dir)
+            .expect("重複TOML読込成功");
+        assert_eq!(dup_loaded.pinned_items().len(), 0);
+        assert_eq!(dup_loaded.pinned_group2_items().len(), 1);
     }
 }

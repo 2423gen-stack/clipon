@@ -24,10 +24,12 @@
 ### Key Features
 
 1. **Double-Tap Key Trigger**: Double-tap `Shift` (or `Ctrl`, `Alt`, `Super`, or any custom key/combo) to summon the history popup in sub-milliseconds. Built-in anti-misfire state machine ignores modifier holds during normal typing (e.g., typing capital letters).
-2. **Instant Keyboard Selection & `←` / `→` Tab Switching**:
+2. **Instant Keyboard Selection & `←` / `→` 3-Tab Switching**:
    - Navigate with `↑` / `↓` + `Enter`, or press a single shortcut key (`1`–`9`, `a`–`z`) to select and paste immediately.
-   - Switch between **📋 History** and **📌 Pinned (Templates)** instantaneously with the `←` and `→` arrow keys.
-3. **📌 Pinned Templates (Persistent Snippets)**: Click the `📌` icon on any history item (text, file paths, or image) to pin it as a permanent template. Pinned items never expire from the ring buffer and are automatically persisted across reboots in `~/.config/clipon/pinned.toml` (`0600`).
+   - Switch between **📋 History**, **📌 Group 1 (`定型句1`)**, and **📌 Group 2 (`定型句2`)** instantaneously with the `←` and `→` arrow keys.
+3. **📌 Two Customizable Pinned Template Groups (`Space` / `Shift+Space`)**:
+   - Press **`Space`** (or click `📌`) on any item (text, file paths, or image) to pin/move it to **Group 1** (yellow `📌`), or press **`Shift+Space`** (`Shift`-click `📌`) to pin/move it to **Group 2** (sky-blue `📌`).
+   - Group names default to `"定型句1"` and `"定型句2"` and can be freely renamed in Settings (`F4`). Pinned items never expire from the ring buffer and are persisted across reboots in `~/.config/clipon/pinned.toml` (`0600`) with full backward compatibility.
 4. **Auto-Paste to Active Window**: Uses a persistent `/dev/uinput` kernel virtual keyboard (with `xdotool` fallback) to send `Ctrl+v` (configurable: `Ctrl+Shift+v`, `Shift+Insert`, etc.) directly to your previous window.
 5. **Text, Files & Images**:
    - **Text**: Single-line preview with newline markers (`↵`).
@@ -117,6 +119,14 @@ clipon --help       Print CLI help
 
 ### Changelog
 
+#### v1.4.0 — Dual Pinned Template Groups (`Space` / `Shift+Space`) & Custom Group Names
+- **Two Pinned Template Tabs (`← 📋 History` | `📌 Group 1` | `📌 Group 2 →`)**: Added a second pinned template group to the popup header bar with sequential `←` / `→` arrow navigation (`History ⇔ Pinned1 ⇔ Pinned2`) and header ellipsis + hover tooltips for long custom names.
+- **`Space` & `Shift+Space` Group Assignment / Cross-Group Move**:
+  - **`Space`** (`pin_key`, or click `📌`): Pins/moves the selected item to **Group 1** (yellow `📌`), or unpins if already in Group 1.
+  - **`Shift+Space`** (`Shift` + `pin_key`, or `Shift`-click `📌`): Pins/moves the selected item to **Group 2** (sky-blue `📌`), or unpins if already in Group 2—guaranteeing zero duplicate membership across groups.
+- **Customizable Group Names (`pinned1_name` / `pinned2_name`)**: Defaulting to `"定型句1"` and `"定型句2"`, both group names can be customized live in the Settings (`F4`) window and are persisted in `config.toml`.
+- **100% Backward-Compatible `pinned.toml` & Orphan Image GC Protection**: Existing `items` entries remain in Group 1 while Group 2 is stored in `items_group2` (`skip_serializing_if = "Vec::is_empty"`), with cached PNG screenshots in both groups protected from orphan garbage collection.
+
 #### v1.3.1 — USB Keyboard Hotplug Auto-Detection & udev `70-` Rule Order Fix
 - **Automatic USB Keyboard Hotplug Detection (`src/keyhook.rs`)**: `run_evdev_loop` now checks for newly attached `/dev/input/event<N>` devices every 3 seconds and automatically re-collects keyboard devices without restarting ClipOn.
 - **Fixed udev Rule Ordering (`99-` → `70-clipon-input.rules`)**: Renamed the generated udev rule from `99-clipon-input.rules` to `70-clipon-input.rules` so `TAG+="uaccess"` is evaluated *before* systemd's `/lib/udev/rules.d/73-seat-late.rules`, ensuring hotplugged USB keyboards immediately receive user read ACLs.
@@ -171,12 +181,12 @@ Windowsの名作『Clibor』のような直感的な動線をLinuxネイティ�
 1. **任意キーの連続叩き（ダブルタップ）で0.001秒ポップアップ**:
    - デフォルトは `Shift` 2回押し（設定画面で「キーを押して設定」により任意のキー・タップ回数・間隔に変更可能）。
    - 通常タイピング中（例：`Shift` を押しながら大文字を入力したとき等）は他キー混入を検知してカウントをリセットするため、**誤爆ゼロ**で動作します。
-2. **直感的なキー選択 ＆ `←` `→` タブ切り替え**:
+2. **直感的なキー選択 ＆ `←` `→` 3タブ切り替え**:
    - `↑` / `↓` キー ＋ `Enter`、または各行の **`1`〜`9` / `a`〜`z` の単打** で即確定し、`/dev/uinput` 仮想キーボードで直前のウィンドウへ `Ctrl+v`（変更可能）を自動送出します。
-   - **`→` キーで「📌 定型句」タブへ移動、`←` キーで「📋 履歴」タブへ瞬時に切り替え**られます。
-3. **📌 ピン留め定型句（永続化機能）**:
-   - 履歴行の **`📌` マーク**をクリックすると、そのアイテム（テキスト・ファイル・画像すべて対応）を「定型句」として固定できます。
-   - 固定された定型句は通常履歴の件数上限で押し流されず、`~/.config/clipon/pinned.toml`（権限 `0600`）へ自動保存されるためPC再起動後も維持されます。
+   - **`←` / `→` キーで「📋 履歴」⇔「📌 定型句1」⇔「📌 定型句2」の3タブを順番に瞬時切り替え**られます。
+3. **📌 2グループ対応ピン留め定型句（`Space` / `Shift+Space`・名前変更可能）**:
+   - 選択行で **`Space`**（または `📌` クリック）を押すと **グループ1（黄色 `📌`）** へ登録／移動し、**`Shift+Space`**（または `Shift`＋`📌` クリック）を押すと **グループ2（水色 `📌`）** へ登録／移動できます（同じグループで再押下すると固定解除）。
+   - グループ名はデフォルトで `「定型句1」「定型句2」` となっており、設定画面（`F4`）から自由な名前へ変更可能です。固定された定型句は `~/.config/clipon/pinned.toml`（権限 `0600`・旧データ完全互換）へ自動保存され、PC再起動後も維持されます。
 4. **テキスト・ファイル・画像（サムネイル付き）対応**:
    - **ファイル (`📄 filename`)**: 絶対パス文字列（`path`）またはファイル実体URI（`file`）として転送可能。
    - **画像 (`🖼️ [画像 WxH]`)**: ポップアップ内に縮小サムネイルを表示。画像データ貼り付け（`image`）または一時保存したPNGパス文字列（`path`）を切り替え可能。
@@ -248,7 +258,9 @@ image_mode = "image" # 画像選択時: "image" (画像データ) | "path" (キ�
 pos_x = 640             # 前回閉じたポップアップ X 座標 (未設定時は自動配置)
 pos_y = 320             # 前回閉じたポップアップ Y 座標
 settings_key = "F4"     # ポップアップ内で設定画面を開くショートカットキー (既定: "F4")
-pin_key = "Space"       # ポップアップ内で選択行を定型句固定/解除するショートカットキー (既定: "Space")
+pin_key = "Space"       # ポップアップ内で選択行を定型句1へ固定/解除するキー (既定: "Space", Shift併用で定型句2)
+pinned1_name = "定型句1" # 定型句グループ1の表示名 (既定: "定型句1", 最大24文字)
+pinned2_name = "定型句2" # 定型句グループ2の表示名 (既定: "定型句2", 最大24文字)
 
 [ui]
 language = "ja"     # UI表示言語: "ja" (日本語) | "en" (English)
@@ -257,6 +269,14 @@ language = "ja"     # UI表示言語: "ja" (日本語) | "en" (English)
 ---
 
 ### 更新履歴 (Changelog)
+
+#### v1.4.0 — 📌 定型句2グループ化（`Space` / `Shift+Space`）＆ グループ名カスタマイズ対応
+- **定型句タブの2グループ拡張（`← 📋 履歴` | `📌 定型句1` | `📌 定型句2 →`）**: ポップアップ上部のタブバーに2つ目の定型句グループを追加し、`←` / `→` キーで `履歴 ⇔ 定型句1 ⇔ 定型句2` をシームレスに往復切り替えできるようになりました（長尺グループ名設定時もタブ幅を自動省略しホバーで全文表示）。
+- **`Space` / `Shift+Space` によるグループ振り分け・グループ間移動**:
+  - **`Space`**（`pin_key` 単体または `📌` クリック）: 選択行を **グループ1（黄色 `📌`）** へ固定／グループ2から移動（既にグループ1なら固定解除）。
+  - **`Shift+Space`**（`Shift` + `pin_key` または `Shift`+`📌` クリック）: 選択行を **グループ2（水色 `📌`）** へ固定／グループ1から移動（既にグループ2なら固定解除）。二重所属が起きない排他移動を保証しています。
+- **定型句グループ名の自由変更（`pinned1_name` / `pinned2_name`）**: デフォルト名 `「定型句1」「定型句2」` を設定画面（`F4`）から任意の名称へ変更・リアルタイム保存できるようになりました。
+- **既存 `pinned.toml` 完全後方互換 ＆ 画像キャッシュ GC 保護**: 既存の定型句データは自動的にグループ1としてそのまま引き継がれ、グループ2の画像定型句も孤立画像キャッシュGCから確実に保護されます。
 
 #### v1.3.1 — USB キーボード後挿し（ホットプラグ）自動追従 ＆ udev ルール順序修正
 - **稼働中のキーボード追加接続（ホットプラグ）自動検出 (`src/keyhook.rs`)**: `evdev` 監視ループ内で 3 秒ごとに `/dev/input/event<数字>` の追加を軽量確認し、新しく接続された USB キーボードを ClipOn 再起動なしで自動的に監視対象へ取り込むよう改善しました。

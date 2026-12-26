@@ -25,6 +25,12 @@ const DEFAULT_PASTE_KEY: &str = "Ctrl+v";
 pub const DEFAULT_POPUP_SETTINGS_KEY: &str = "F4";
 /// ポップアップ表示中に選択行を定型句固定／解除するデフォルトショートカットキー。
 pub const DEFAULT_POPUP_PIN_KEY: &str = "Space";
+/// 定型句グループ1のデフォルト表示名。
+pub const DEFAULT_PINNED1_NAME: &str = "定型句1";
+/// 定型句グループ2のデフォルト表示名。
+pub const DEFAULT_PINNED2_NAME: &str = "定型句2";
+/// 定型句グループ名の最大許容文字数。
+const MAX_GROUP_NAME_CHARS: usize = 24;
 
 /// アプリケーション全体の設定。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +126,10 @@ pub struct PopupConfig {
     pub settings_key: String,
     /// ポップアップ内で選択中の履歴行を定型句固定／解除するショートカットキー（既定: `"Space"`）。
     pub pin_key: String,
+    /// 定型句グループ1のタブ表示名（既定: `"定型句1"`）。
+    pub pinned1_name: String,
+    /// 定型句グループ2のタブ表示名（既定: `"定型句2"`）。
+    pub pinned2_name: String,
 }
 
 impl Default for PopupConfig {
@@ -129,6 +139,8 @@ impl Default for PopupConfig {
             pos_y: None,
             settings_key: DEFAULT_POPUP_SETTINGS_KEY.to_string(),
             pin_key: DEFAULT_POPUP_PIN_KEY.to_string(),
+            pinned1_name: DEFAULT_PINNED1_NAME.to_string(),
+            pinned2_name: DEFAULT_PINNED2_NAME.to_string(),
         }
     }
 }
@@ -229,6 +241,11 @@ impl AppConfig {
                 self.popup.pin_key = DEFAULT_POPUP_PIN_KEY.to_string();
             }
         }
+
+        self.popup.pinned1_name =
+            sanitize_group_name(&self.popup.pinned1_name, DEFAULT_PINNED1_NAME);
+        self.popup.pinned2_name =
+            sanitize_group_name(&self.popup.pinned2_name, DEFAULT_PINNED2_NAME);
     }
 
     /// 指定パスから `config.toml` を読み込む。ファイルが存在しない場合はデフォルト設定を返す。
@@ -347,6 +364,19 @@ fn normalize_popup_key_alias(raw: &str) -> String {
         "del" => "delete".to_string(),
         other => other.to_string(),
     }
+}
+
+/// 定型句グループ表示名を安全な形式（制御文字・VS16・欠落グリフ除去・長さ制限・空文字時は既定名）へ正規化する。
+fn sanitize_group_name(raw: &str, default_name: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '\u{fe0f}' | '\u{21b5}' | '\u{2715}'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return default_name.to_string();
+    }
+    trimmed.chars().take(MAX_GROUP_NAME_CHARS).collect()
 }
 
 /// ユーザー設定ディレクトリ（通常 `~/.config`）を取得する。
@@ -625,6 +655,8 @@ mod tests {
         assert_eq!(cfg.popup.pos_y, None);
         assert_eq!(cfg.popup.settings_key, "F4");
         assert_eq!(cfg.popup.pin_key, "Space");
+        assert_eq!(cfg.popup.pinned1_name, "定型句1");
+        assert_eq!(cfg.popup.pinned2_name, "定型句2");
         assert_eq!(cfg.ui.language, UiLanguage::Ja);
     }
 
@@ -650,6 +682,8 @@ mod tests {
         custom.popup.pos_y = Some(320);
         custom.popup.settings_key = "F2".to_string();
         custom.popup.pin_key = "Tab".to_string();
+        custom.popup.pinned1_name = "仕事用".to_string();
+        custom.popup.pinned2_name = "AIプロンプト".to_string();
         custom.ui.language = UiLanguage::En;
 
         custom.save_to_path(&path).expect("保存成功");
@@ -733,6 +767,20 @@ pin_key = "Ins"
         let loaded_alias = AppConfig::load_from_path(&path).expect("読込成功");
         assert_eq!(loaded_alias.popup.settings_key, "Insert");
         assert_eq!(loaded_alias.popup.pin_key, "Space");
+
+        // 空文字や制御文字・VS16・欠落グリフ入りのグループ名および超過長が安全に正規化されること
+        let abnormal_toml = concat!(
+            "[popup]\n",
+            "pinned1_name = \"   \\u21b5\\u2715 \"\n",
+            "pinned2_name = \"\\U0001f5bc\\ufe0f\\u21b5\\u2715あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ\"\n",
+        );
+        std::fs::write(&path, abnormal_toml).expect("グループ名異常値TOML書き込み");
+        let loaded_names = AppConfig::load_from_path(&path).expect("読込成功");
+        assert_eq!(loaded_names.popup.pinned1_name, "定型句1");
+        assert!(!loaded_names.popup.pinned2_name.contains('\u{fe0f}'));
+        assert!(!loaded_names.popup.pinned2_name.contains('\u{21b5}'));
+        assert!(!loaded_names.popup.pinned2_name.contains('\u{2715}'));
+        assert_eq!(loaded_names.popup.pinned2_name.chars().count(), MAX_GROUP_NAME_CHARS);
     }
 
     #[test]
